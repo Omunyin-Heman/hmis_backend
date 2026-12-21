@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Patient Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: Arial; background: #f4f6f9; padding: 20px; }
+        .card { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+        .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; }
+
+        .vital { padding: 15px; border-radius: 8px; text-align: center; font-weight: bold; }
+
+        .normal { background: #d4edda; color: green; }
+        .high { background: #f8d7da; color: red; }
+        .low { background: #fff3cd; color: orange; }
+
+        .risk-high { color: red; font-weight: bold; }
+        .risk-mid { color: orange; font-weight: bold; }
+        .risk-low { color: green; font-weight: bold; }
+    </style>
+</head>
+
+<body>
+
+<!-- 👤 PATIENT INFO -->
+<div class="card">
+    <h2>{{ patient.first_name }} {{ patient.last_name }}</h2>
+    <p>Gender: {{ patient.gender }} | DOB: {{ patient.dob }}</p>
+</div>
+
+<!-- ❤️ LATEST VITALS -->
+<div class="card">
+    <h3>Latest Vitals</h3>
+
+    <div class="grid">
+
+        <div class="vital {{ latest.temp_flag|lower }}">
+            Temp: {{ latest.temperature }} °C <br>
+            {{ latest.temp_flag }}
+        </div>
+
+        <div class="vital {{ latest.bp_flag|lower }}">
+            BP: {{ latest.systolic_bp }}/{{ latest.diastolic_bp }} <br>
+            {{ latest.bp_flag }}
+        </div>
+
+        <div class="vital {{ latest.pulse_flag|lower }}">
+            Pulse: {{ latest.pulse_rate }} bpm <br>
+            {{ latest.pulse_flag }}
+        </div>
+
+        <div class="vital {{ latest.spo2_flag|lower }}">
+            SpO2: {{ latest.spo2 }}% <br>
+            {{ latest.spo2_flag }}
+        </div>
+
+    </div>
+
+    <br>
+    <p>
+        Risk Level:
+        <span class="
+            {% if latest.risk_level == 'HIGH RISK' %}risk-high
+            {% elif latest.risk_level == 'MODERATE' %}risk-mid
+            {% else %}risk-low
+            {% endif %}
+        ">
+            {{ latest.risk_level }}
+        </span>
+    </p>
+</div>
+
+<!-- 📊 CHART -->
+<div class="card">
+    <h3>Vitals Trend</h3>
+    <canvas id="vitalsChart"></canvas>
+</div>
+
+<script>
+const data = {
+    labels: [
+        {% for v in vitals %}
+            "{{ v.recorded_at|date:'H:i' }}",
+        {% endfor %}
+    ],
+    datasets: [
+        {
+            label: "Temperature",
+            data: [{% for v in vitals %} {{ v.temperature|default:0 }}, {% endfor %}],
+            borderColor: "red"
+        },
+        {
+            label: "Pulse",
+            data: [{% for v in vitals %} {{ v.pulse_rate|default:0 }}, {% endfor %}],
+            borderColor: "blue"
+        },
+        {
+            label: "SpO2",
+            data: [{% for v in vitals %} {{ v.spo2|default:0 }}, {% endfor %}],
+            borderColor: "green"
+        }
+    ]
+};
+
+new Chart(document.getElementById('vitalsChart'), {
+    type: 'line',
+    data: data,
+});
+</script>
+
+</body>
+</html>

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>ICU Monitor</title>
+    <style>
+        body { font-family: Arial; background:#0b0f19; color:white; }
+        .card { padding:20px; margin:10px; background:#1c2333; border-radius:10px; }
+        .alert { color:red; font-weight:bold; }
+    </style>
+</head>
+<body>
+
+<h1>🏥 ICU LIVE MONITOR</h1>
+
+<div class="card">
+    <h3>SpO2: <span id="spo2"></span></h3>
+    <h3>Pulse: <span id="pulse"></span></h3>
+    <h3>BP: <span id="bp"></span></h3>
+    <h3>Temp: <span id="temp"></span></h3>
+</div>
+
+<div class="card alert" id="alertBox"></div>
+
+<script>
+const encounterId = 1; // dynamic later
+
+const socket = new WebSocket(
+    "ws://" + window.location.host + "/ws/icu/" + encounterId + "/"
+);
+
+socket.onmessage = function(e) {
+    const data = JSON.parse(e.data).data;
+
+    document.getElementById("spo2").innerText = data.spo2;
+    document.getElementById("pulse").innerText = data.pulse_rate;
+    document.getElementById("bp").innerText = data.bp;
+    document.getElementById("temp").innerText = data.temperature;
+
+    let alertBox = document.getElementById("alertBox");
+
+    if (data.bp_flag === "CRISIS" || data.spo2_flag === "CRITICAL") {
+        alertBox.innerText = "🚨 CRITICAL PATIENT ALERT!";
+    } else {
+        alertBox.innerText = "";
+    }
+};
+</script>
+
+</body>
+</html>

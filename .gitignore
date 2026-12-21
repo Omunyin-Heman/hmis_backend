@@ -1,0 +1,50 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+env/
+.venv/
+
+# Django
+staticfiles/
+media/
+*.log
+
+# Database files
+*.sqlite3
+*.db
+
+# Patient data and backups
+backups/
+database_backups/
+data/
+*.sql
+*.dump
+*.bak
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local code backups and temporary files
+*.bak
+*.bak_*
+*.before_*
+*_temp.py
+*.log
+
+# Database and patient exports
+*.csv
+*.xlsx
+*.xls
+*.jsonl

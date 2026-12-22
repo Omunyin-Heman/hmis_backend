@@ -379,21 +379,46 @@ class CustomLoginView(TokenObtainPairView):
 # =====================================================
 
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def soc_metrics(request):
+    user = request.user
+
+    # Only facility administrators and platform superusers
+    # can access SOC metrics.
+    if not (user.is_superuser or user.role == "admin"):
+        return Response(
+            {"detail": "You do not have permission to access SOC metrics."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    events = SecurityEvent.objects.all()
+    sessions = UserSession.objects.all()
+
+    # Facility administrators can only view their own facility.
+    # Platform superusers retain system-wide access.
+    if not user.is_superuser:
+        if not user.facility_id:
+            return Response(
+                {"detail": "Your account is not assigned to a facility."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        events = events.filter(user__facility_id=user.facility_id)
+        sessions = sessions.filter(user__facility_id=user.facility_id)
+
     return Response({
-        "logins_today": SecurityEvent.objects.filter(
+        "logins_today": events.filter(
             event_type="LOGIN_SUCCESS"
         ).count(),
 
-        "failed_logins": SecurityEvent.objects.filter(
+        "failed_logins": events.filter(
             event_type="LOGIN_FAILED"
         ).count(),
 
-        "active_users": UserSession.objects.filter(
+        "active_users": sessions.filter(
             is_active=True
         ).count(),
     })
-
 # =====================================================
 # AUDIT LOGS
 # =====================================================

@@ -5,8 +5,10 @@ from apps.core.models import (
     AuditLog,
     Facility,
     FacilityLetterhead,
+    SecurityEvent,
     User,
     UserAccessGrant,
+    UserSession,
 )
 
 
@@ -16,7 +18,7 @@ class UserManagerTests(TestCase):
             email="staff-test-49@example.com",
             password="Strong-Test-Password-123!",
         )
-        self.assertEqual(user.email, "HEMAN@example.com")
+        self.assertEqual(user.email, "staff-test-49@example.com")
 
     def test_create_user_hashes_password(self):
         password = "Strong-Test-Password-123!"
@@ -254,6 +256,12 @@ class FacilityApiPermissionTests(TestCase):
             facility=self.facility,
         )
 
+        self.superuser = User.objects.create_superuser(
+            email="platform-admin-test@example.com",
+            password="Strong-Test-Password-123!",
+            role="admin",
+        )
+
     def test_authenticated_doctor_can_read_facilities(self):
         self.client.force_authenticate(user=self.doctor)
         response = self.client.get("/api/v1/core/facilities/")
@@ -288,22 +296,92 @@ class FacilityApiPermissionTests(TestCase):
         self.facility.refresh_from_db()
         self.assertEqual(self.facility.name, "Existing Facility")
 
-    def test_admin_can_create_facility(self):
+    def test_facility_admin_cannot_create_facility(self):
         self.client.force_authenticate(user=self.admin)
+
         response = self.client.post(
             "/api/v1/core/facilities/",
             {
-                "name": "Admin Created Facility",
+                "name": "Unauthorized Facility",
                 "facility_code": "FAC-ADMIN-001",
                 "type": "Hospital",
             },
             format="json",
         )
-        self.assertEqual(response.status_code, 201, response.data)
-        self.assertTrue(
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(
             Facility.objects.filter(
                 facility_code="FAC-ADMIN-001"
             ).exists()
+        )
+
+
+    def test_facility_admin_cannot_modify_facility(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.patch(
+            f"/api/v1/core/facilities/{self.facility.id}/",
+            {"name": "Changed by Facility Admin"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+        self.facility.refresh_from_db()
+        self.assertEqual(self.facility.name, "Existing Facility")
+
+
+    def test_facility_admin_cannot_delete_facility(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.delete(
+            f"/api/v1/core/facilities/{self.facility.id}/"
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(
+            Facility.objects.filter(id=self.facility.id).exists()
+        )
+
+
+    def test_superuser_can_create_facility(self):
+        self.client.force_authenticate(user=self.superuser)
+
+        response = self.client.post(
+            "/api/v1/core/facilities/",
+            {
+                "name": "Platform Created Facility",
+                "facility_code": "FAC-PLATFORM-001",
+                "type": "Hospital",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+
+
+    def test_superuser_can_modify_facility(self):
+        self.client.force_authenticate(user=self.superuser)
+
+        response = self.client.patch(
+            f"/api/v1/core/facilities/{self.facility.id}/",
+            {"name": "Updated by Platform Admin"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_superuser_can_delete_facility(self):
+        self.client.force_authenticate(user=self.superuser)
+
+        response = self.client.delete(
+            f"/api/v1/core/facilities/{self.facility.id}/"
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(
+            Facility.objects.filter(id=self.facility.id).exists()
         )
 
 
@@ -783,3 +861,108 @@ class UserAccessGrantBulkApiTests(UserAccessGrantApiTests):
             format="json",
         )
         self.assertEqual(response.status_code, 404)
+
+
+class SOCMetricsPermissionTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+        self.facility1 = Facility.objects.create(
+            name="SOC Facility One",
+            facility_code="SOC-FAC-001",
+            type="Hospital",
+        )
+
+        self.facility2 = Facility.objects.create(
+            name="SOC Facility Two",
+            facility_code="SOC-FAC-002",
+            type="Hospital",
+        )
+
+        self.admin = User.objects.create_user(
+            email="soc-admin@example.com",
+            password="Strong-Test-Password-123!",
+            role="admin",
+            facility=self.facility1,
+        )
+
+        self.doctor = User.objects.create_user(
+            email="soc-doctor@example.com",
+            password="Strong-Test-Password-123!",
+            role="doctor",
+            facility=self.facility1,
+        )
+
+        self.other_user = User.objects.create_user(
+            email="soc-other@example.com",
+            password="Strong-Test-Password-123!",
+            role="nurse",
+            facility=self.facility2,
+        )
+
+        self.superuser = User.objects.create_superuser(
+            email="soc-platform@example.com",
+            password="Strong-Test-Password-123!",
+        )
+
+        SecurityEvent.objects.create(
+            user=self.admin,
+            event_type="LOGIN_SUCCESS",
+            severity="INFO",
+            ip_address="127.0.0.1",
+        )
+
+        SecurityEvent.objects.create(
+            user=self.other_user,
+            event_type="LOGIN_FAILED",
+            severity="WARNING",
+            ip_address="127.0.0.2",
+        )
+
+        UserSession.objects.create(
+            user=self.admin,
+            device_id="device-one",
+            ip_address="127.0.0.1",
+            user_agent="Test Browser",
+            is_active=True,
+        )
+
+        UserSession.objects.create(
+            user=self.other_user,
+            device_id="device-two",
+            ip_address="127.0.0.2",
+            user_agent="Test Browser",
+            is_active=True,
+        )
+
+    def test_facility_admin_sees_only_own_facility_metrics(self):
+        self.client.force_authenticate(user=self.admin)
+
+        response = self.client.get("/api/v1/core/soc/metrics/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["logins_today"], 1)
+        self.assertEqual(response.data["failed_logins"], 0)
+        self.assertEqual(response.data["active_users"], 1)
+
+    def test_platform_superuser_sees_system_wide_metrics(self):
+        self.client.force_authenticate(user=self.superuser)
+
+        response = self.client.get("/api/v1/core/soc/metrics/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["logins_today"], 1)
+        self.assertEqual(response.data["failed_logins"], 1)
+        self.assertEqual(response.data["active_users"], 2)
+
+    def test_doctor_cannot_access_soc_metrics(self):
+        self.client.force_authenticate(user=self.doctor)
+
+        response = self.client.get("/api/v1/core/soc/metrics/")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_unauthenticated_user_cannot_access_soc_metrics(self):
+        response = self.client.get("/api/v1/core/soc/metrics/")
+
+        self.assertEqual(response.status_code, 401)

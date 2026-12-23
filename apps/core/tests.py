@@ -10,6 +10,9 @@ from apps.core.models import (
     UserAccessGrant,
     UserSession,
 )
+from apps.core.backend import EmailBackend
+from apps.hr.models import Staff
+from django.core.exceptions import PermissionDenied
 
 
 class UserManagerTests(TestCase):
@@ -62,6 +65,202 @@ class UserManagerTests(TestCase):
                 is_superuser=False,
             )
 
+class EmailBackendTests(TestCase):
+    def setUp(self):
+        self.backend = EmailBackend()
+        self.password = "Strong-Test-Password-123!"
+
+    def create_user(self, email, is_active=True):
+        return User.objects.create_user(
+            email=email,
+            password=self.password,
+            is_active=is_active,
+        )
+
+    def test_active_user_without_staff_can_authenticate(self):
+        user = self.create_user("backend-test-1@example.com")
+
+        authenticated = self.backend.authenticate(
+            None,
+            username=user.email,
+            password=self.password,
+        )
+
+        self.assertEqual(authenticated, user)
+
+    def test_active_user_with_active_staff_can_authenticate(self):
+        user = self.create_user("backend-test-2@example.com")
+
+        Staff.objects.create(
+            user=user,
+            staff_id="BACKEND-002",
+            role="NURSE",
+            is_active=True,
+        )
+
+        authenticated = self.backend.authenticate(
+            None,
+            username=user.email,
+            password=self.password,
+        )
+
+        self.assertEqual(authenticated, user)
+
+    def test_inactive_user_cannot_authenticate(self):
+        user = self.create_user(
+            "backend-test-3@example.com",
+            is_active=False,
+        )
+
+        with self.assertRaises(PermissionDenied):
+            self.backend.authenticate(
+                None,
+                username=user.email,
+                password=self.password,
+            )
+
+    def test_user_with_inactive_staff_cannot_authenticate(self):
+        user = self.create_user("backend-test-4@example.com")
+
+        Staff.objects.create(
+            user=user,
+            staff_id="BACKEND-004",
+            role="NURSE",
+            is_active=False,
+        )
+
+        with self.assertRaises(PermissionDenied):
+            self.backend.authenticate(
+                None,
+                username=user.email,
+                password=self.password,
+            )
+
+class LoginAuditTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.password = "Strong-Test-Password-123!"
+
+        self.facility = Facility.objects.create(
+            name="Login Audit Facility",
+            facility_code="LOGIN-AUDIT-001",
+            type="Hospital",
+        )
+
+        self.user = User.objects.create_user(
+            email="login-audit@example.com",
+            password=self.password,
+            facility=self.facility,
+        )
+
+    def test_successful_login_creates_security_event_and_session(self):
+        response = self.client.post(
+            "/api/v1/core/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+            REMOTE_ADDR="192.0.2.10",
+            HTTP_USER_AGENT="Login Audit Test Browser",
+            HTTP_X_DEVICE_ID="login-audit-device-001",
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        self.assertTrue(
+            SecurityEvent.objects.filter(
+                user=self.user,
+                event_type="LOGIN_SUCCESS",
+                severity="INFO",
+                ip_address="192.0.2.10",
+            ).exists()
+        )
+
+        self.assertTrue(
+            UserSession.objects.filter(
+                user=self.user,
+                device_id="login-audit-device-001",
+                ip_address="192.0.2.10",
+                user_agent="Login Audit Test Browser",
+                is_active=True,
+            ).exists()
+        )
+
+    def test_failed_login_for_existing_user_creates_security_event(self):
+        response = self.client.post(
+            "/api/v1/core/auth/login/",
+            {
+                "email": self.user.email,
+                "password": "Incorrect-Password-123!",
+            },
+            format="json",
+            REMOTE_ADDR="192.0.2.11",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+        self.assertTrue(
+            SecurityEvent.objects.filter(
+                user=self.user,
+                event_type="LOGIN_FAILED",
+                severity="WARNING",
+                ip_address="192.0.2.11",
+            ).exists()
+        )
+
+    def test_failed_login_for_unknown_email_returns_generic_error(self):
+        response = self.client.post(
+            "/api/v1/core/auth/login/",
+            {
+                "email": "unknown-login@example.com",
+                "password": "Incorrect-Password-123!",
+            },
+            format="json",
+            REMOTE_ADDR="192.0.2.12",
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data["detail"],
+            "Invalid email or password.",
+        )
+
+        self.assertEqual(SecurityEvent.objects.count(), 0)
+        self.assertEqual(UserSession.objects.count(), 0)
+
+    def test_user_with_inactive_staff_cannot_login(self):
+        Staff.objects.create(
+            user=self.user,
+            staff_id="LOGIN-AUDIT-001",
+            role="NURSE",
+            is_active=False,
+        )
+
+        response = self.client.post(
+            "/api/v1/core/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+            REMOTE_ADDR="192.0.2.13",
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data["detail"],
+            "Invalid email or password.",
+        )
+
+        self.assertFalse(
+            SecurityEvent.objects.filter(
+                user=self.user,
+                event_type="LOGIN_SUCCESS",
+            ).exists()
+        )
+
+        self.assertEqual(UserSession.objects.count(), 0)
 
 class CoreRelationshipTests(TestCase):
     def setUp(self):

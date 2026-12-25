@@ -96,10 +96,6 @@ from .permissions import (
 
 )
 
-
-
-
-
 # ==========================================================
 
 
@@ -220,20 +216,13 @@ class LabReagentRequestOptionsViewSet(viewsets.ViewSet):
             ),
         })
 
-
-
 # LAB TESTS
 
 # ==========================================================
 
-
-
 class LabTestTariffViewSet(viewsets.ModelViewSet):
 
     """Facility-scoped payer tariffs, separate from legacy test prices."""
-
-
-
     serializer_class = LabTestTariffSerializer
 
     filter_backends = [
@@ -260,20 +249,13 @@ class LabTestTariffViewSet(viewsets.ModelViewSet):
         facility_id = self.request.user.facility_id
 
         if not facility_id:
-            return LabOrder.objects.none()
+            return LabTestTariff.objects.none()
 
         return (
-            LabOrder.objects
-            .filter(encounter__facility_id=facility_id)
-            .select_related(
-                "patient",
-                "encounter",
-                "ordered_by",
-                "encounter__doctor",
-            )
-            .prefetch_related("items")
+            LabTestTariff.objects
+            .filter(facility_id=facility_id)
+            .select_related("test", "provider", "plan")
         )
-
 
 
     def get_permissions(self):
@@ -317,8 +299,6 @@ class LabTestTariffViewSet(viewsets.ModelViewSet):
 
         serializer.save(updated_by=self.request.user)
 
-
-
     def destroy(self, request, *args, **kwargs):
 
         instance = self.get_object()
@@ -337,10 +317,6 @@ class LabTestTariffViewSet(viewsets.ModelViewSet):
 
         })
 
-
-
-
-
 class LabTestViewSet(viewsets.ModelViewSet):
 
     queryset = LabTest.objects.all()
@@ -356,9 +332,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
         IsLab,
 
     ]
-
-
-
     filter_backends = [
 
         DjangoFilterBackend,
@@ -368,9 +341,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
         filters.OrderingFilter,
 
     ]
-
-
-
     search_fields = [
 
         "name",
@@ -380,9 +350,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
         "category",
 
     ]
-
-
-
     filterset_fields = [
 
         "category",
@@ -390,9 +357,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
         "specimen_type",
 
     ]
-
-
-
     ordering_fields = [
 
         "name",
@@ -401,11 +365,7 @@ class LabTestViewSet(viewsets.ModelViewSet):
 
     ]
 
-
-
     ordering = ["name"]
-
-
 
     def get_queryset(self):
 
@@ -416,8 +376,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(is_active=True)
 
         return queryset
-
-
 
     def destroy(self, request, *args, **kwargs):
 
@@ -435,8 +393,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
 
         return Response({"detail": "Test deactivated; historical records were retained."})
 
-
-
     def get_permissions(self):
 
         if self.action in ["list", "retrieve"]:
@@ -449,8 +405,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
 
             ]
 
-
-
         return [
 
             IsAuthenticated(),
@@ -458,10 +412,6 @@ class LabTestViewSet(viewsets.ModelViewSet):
             IsLab(),
 
         ]
-
-
-
-
 
 class LabTestParameterViewSet(viewsets.ModelViewSet):
 
@@ -490,7 +440,6 @@ class LabTestParameterViewSet(viewsets.ModelViewSet):
     ordering = ["test__name", "display_order", "name"]
 
 
-
     def get_queryset(self):
 
         queryset = LabTestParameter.objects.select_related("test").all()
@@ -501,8 +450,6 @@ class LabTestParameterViewSet(viewsets.ModelViewSet):
 
         return queryset
 
-
-
     def get_permissions(self):
 
         if self.action in ["list", "retrieve"]:
@@ -510,8 +457,6 @@ class LabTestParameterViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated(), IsDoctorOrLabOrAdmin()]
 
         return [IsAuthenticated(), IsLab()]
-
-
 
     def destroy(self, request, *args, **kwargs):
 
@@ -528,10 +473,6 @@ class LabTestParameterViewSet(viewsets.ModelViewSet):
             "detail": "Parameter deactivated; historical references were retained."
 
         })
-
-
-
-
 
 class LabReferenceRangeViewSet(viewsets.ModelViewSet):
 
@@ -606,9 +547,6 @@ class LabReferenceRangeViewSet(viewsets.ModelViewSet):
         "parameter__test__name",
         "parameter__name",
     ]
-
-
-
     def get_permissions(self):
 
         if self.action in ["list", "retrieve"]:
@@ -620,9 +558,6 @@ class LabReferenceRangeViewSet(viewsets.ModelViewSet):
                 IsDoctorOrLabOrAdmin(),
 
             ]
-
-
-
         if self.action == "approve":
 
             return [
@@ -642,9 +577,6 @@ class LabReferenceRangeViewSet(viewsets.ModelViewSet):
                 IsDoctorOrLabOrAdmin(),
 
             ]
-
-
-
         return [
 
             IsAuthenticated(),
@@ -652,8 +584,6 @@ class LabReferenceRangeViewSet(viewsets.ModelViewSet):
             IsLab(),
 
         ]
-
-
 
     def perform_create(self, serializer):
         facility_id = getattr(self.request.user, "facility_id", None)
@@ -958,8 +888,6 @@ class LabOrderViewSet(viewsets.ModelViewSet):
         IsDoctorOrLab,
 
     ]
-
-
 
     def get_queryset(self):
 

@@ -3926,15 +3926,11 @@ class LabReferenceRangeSafetyTests(APITestCase):
 
 
         cls.encounter = Encounter.objects.create(
-
             patient=cls.patient,
-
             visit_number="LAB-RANGE-TEST-VISIT",
-
             doctor=cls.doctor,
-
+            facility=cls.facility,
             created_by=cls.doctor,
-
         )
 
         cls.order = LabOrder.objects.create(
@@ -4796,7 +4792,7 @@ class LabOrderBillingAPITests(APITestCase):
     def setUpTestData(cls):
 
         from apps.laboratory.models import LabTestTariff
-
+        from apps.insurance.models import InsuranceProvider, InsurancePlan
 
 
         cls.facility_a = Facility.objects.create(
@@ -4892,8 +4888,6 @@ class LabOrderBillingAPITests(APITestCase):
             facility=cls.facility_a,
 
         )
-
-
 
         cls.patient_a = Patient.objects.create(
 
@@ -5037,6 +5031,36 @@ class LabOrderBillingAPITests(APITestCase):
 
         )
 
+        cls.provider_a = InsuranceProvider.objects.create(
+            facility=cls.facility_a,
+            name="Lab Billing Insurer A",
+            code="LAB-BILL-INS-A",
+            is_active=True,
+        )
+
+        cls.plan_a = InsurancePlan.objects.create(
+            facility=cls.facility_a,
+            provider=cls.provider_a,
+            name="Lab Billing Plan A",
+            code="LAB-BILL-PLAN-A",
+            is_active=True,
+        )
+
+        cls.provider_b = InsuranceProvider.objects.create(
+            facility=cls.facility_b,
+            name="Lab Billing Insurer B",
+            code="LAB-BILL-INS-B",
+            is_active=True,
+        )
+
+        cls.plan_b = InsurancePlan.objects.create(
+            facility=cls.facility_b,
+            provider=cls.provider_b,
+            name="Lab Billing Plan B",
+            code="LAB-BILL-PLAN-B",
+            is_active=True,
+        )
+
     def bill_url(self, order=None):
 
         order = order or self.order_a
@@ -5101,6 +5125,127 @@ class LabOrderBillingAPITests(APITestCase):
         self.assertEqual(record.payer_category, "sha_comprehensive")
         self.assertEqual(record.payer_name, "sha mwalimu")
         self.assertEqual(record.bill_id, bill.id)
+
+    def test_provider_plan_tariff_prices_bill_correctly(self):
+        from decimal import Decimal
+        from apps.finance.models import Bill, BillItem
+        from apps.laboratory.models import LabOrderBilling, LabTestTariff
+
+        LabTestTariff.objects.create(
+            facility=self.facility_a,
+            test=self.test_item,
+            provider=self.provider_a,
+            plan=self.plan_a,
+            payer_category=None,
+            payer_name="",
+            price=Decimal("1250.00"),
+            effective_from=date.today(),
+            is_active=True,
+            created_by=self.lab_a,
+            updated_by=self.lab_a,
+        )
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+
+        bill = Bill.objects.get(pk=response.data["bill_id"])
+        item = BillItem.objects.get(bill=bill)
+        record = LabOrderBilling.objects.get(order=self.order_a)
+
+        self.assertEqual(item.unit_price, Decimal("1250.00"))
+        self.assertEqual(item.quantity, 2)
+        self.assertEqual(bill.total_amount, Decimal("2500.00"))
+
+        self.assertEqual(record.provider_id, self.provider_a.pk)
+        self.assertEqual(record.plan_id, self.plan_a.pk)
+        self.assertIsNone(record.payer_category)
+        self.assertEqual(record.bill_id, bill.pk)
+
+    def test_provider_plan_with_legacy_payer_fields_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+                "payer_category": "sha_standard",
+                "payer_name": "",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_provider_from_another_facility_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_b.pk,
+                "plan": self.plan_b.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_provider_without_plan_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_plan_without_provider_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
 
     def test_finance_billing_uses_tariff_and_records_facility(self):
 
@@ -5277,7 +5422,111 @@ class LabOrderBillingAPITests(APITestCase):
 
         self.assertEqual(LabOrderBilling.objects.count(), 0)
 
+    def test_inactive_provider_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
 
+        self.provider_a.is_active = False
+        self.provider_a.save(update_fields=["is_active"])
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_inactive_plan_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.plan_a.is_active = False
+        self.plan_a.save(update_fields=["is_active"])
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_tariff_for_different_plan_is_rejected(self):
+        from decimal import Decimal
+        from apps.finance.models import Bill
+        from apps.insurance.models import InsurancePlan
+        from apps.laboratory.models import LabOrderBilling, LabTestTariff
+
+        other_plan = InsurancePlan.objects.create(
+            facility=self.facility_a,
+            provider=self.provider_a,
+            name="Lab Billing Other Plan",
+            code="LAB-BILL-OTHER-PLAN",
+            is_active=True,
+        )
+
+        LabTestTariff.objects.create(
+            facility=self.facility_a,
+            test=self.test_item,
+            provider=self.provider_a,
+            plan=other_plan,
+            payer_category=None,
+            payer_name="",
+            price=Decimal("1400.00"),
+            effective_from=date.today(),
+            is_active=True,
+            created_by=self.lab_a,
+            updated_by=self.lab_a,
+        )
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
+
+    def test_provider_plan_without_matching_tariff_is_rejected(self):
+        from apps.finance.models import Bill
+        from apps.laboratory.models import LabOrderBilling
+
+        self.client.force_authenticate(self.finance_a)
+
+        response = self.client.post(
+            self.bill_url(),
+            {
+                "provider": self.provider_a.pk,
+                "plan": self.plan_a.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(Bill.objects.count(), 0)
+        self.assertEqual(LabOrderBilling.objects.count(), 0)
 
     def test_lab_role_cannot_use_finance_billing_action(self):
 
@@ -7176,6 +7425,7 @@ class LabAnalyzerResultInterpretationTests(APITestCase):
             patient=cls.patient,
             visit_number="ANALYZER-INTERPRET-VISIT",
             doctor=cls.doctor,
+            facility=cls.facility,
             created_by=cls.doctor,
         )
 

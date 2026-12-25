@@ -2357,79 +2357,28 @@ class LabReagentRequestSerializer(serializers.ModelSerializer):
         return attrs
 
     @transaction.atomic
-    
-    @transaction.atomic
     def create(self, validated_data):
-        items_data = validated_data.pop(
-            "items",
-            [],
-        )
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
 
-        encounter = validated_data.get("encounter")
-        facility_id = getattr(encounter, "facility_id", None)
+        facility_id = getattr(user, "facility_id", None)
 
-        if encounter is None or facility_id is None:
-            raise serializers.ValidationError({
-                "encounter": (
-                    "A valid encounter with an assigned facility is required."
-                )
-            })
-
-        # The encounter is authoritative for both patient and facility.
-        validated_data["patient"] = encounter.patient
-
-        # Resolve analyzer mappings independently for each new order item.
-        # Only a single active analyzer/test mapping at the encounter
-        # facility is assigned automatically. Never guess between analyzers.
-        for index, item in enumerate(items_data):
-            if item.get("analyzer_test_mapping") is not None:
-                # Explicit mappings have already passed facility, test and
-                # active-status validation in validate().
-                continue
-
-            eligible_mappings = list(
-                LabAnalyzerTestMapping.objects.filter(
-                    test_id=item["test"].pk,
-                    analyzer__facility_id=facility_id,
-                    active=True,
-                    configuration_status="approved",
-                    analyzer__active=True,
-                    analyzer__status="active",
-                    analyzer__configuration_status="approved",
-                )
-                .select_related("analyzer", "test")
-                .order_by("id")[:2]
+        if not getattr(user, "is_authenticated", False):
+            raise serializers.ValidationError(
+                "Authentication is required to request laboratory stock."
             )
 
-            if len(eligible_mappings) > 1:
-                raise serializers.ValidationError({
-                    "items": {
-                        index: {
-                            "analyzer_test_mapping": (
-                                "Multiple active analyzers are configured "
-                                "for this test at the encounter facility. "
-                                "An explicit analyzer selection is required."
-                            )
-                        }
-                    }
-                })
-
-            if len(eligible_mappings) == 1:
-                item["analyzer_test_mapping"] = eligible_mappings[0]
-
-        order = LabOrder.objects.create(
-            **validated_data
-        )
-
-        for item in items_data:
-            LabOrderItem.objects.create(
-                order=order,
-                **item
+        if not facility_id:
+            raise serializers.ValidationError(
+                "Your user account must be assigned to a facility."
             )
 
-        return order
-
-
+        return LabReagentRequest.objects.create(
+            request_no=f"LAB-REQ-{uuid.uuid4().hex.upper()}",
+            facility_id=facility_id,
+            requested_by=user,
+            **validated_data,
+        )
 
 # ==========================================================
 # ANALYZER CONFIGURATION SERIALIZERS
@@ -2460,120 +2409,6 @@ class LabAnalyzerSerializer(serializers.ModelSerializer):
             "approved_by",
             "approved_at",
         )
-
-    def validate(self, attrs):
-        if self.instance is not None:
-            if "status" in self.initial_data:
-                raise serializers.ValidationError({
-                    "status": (
-                        "Order status must be changed through the "
-                        "laboratory workflow actions."
-                    )
-                })
-
-            if (
-                "items" in self.initial_data
-                and self.instance.status != "pending"
-            ):
-                raise serializers.ValidationError({
-                    "items": (
-                        "Requested tests can only be amended while the "
-                        "laboratory order is pending."
-                    )
-                })
-
-            if (
-                "encounter" in attrs
-                and attrs["encounter"].pk != self.instance.encounter_id
-            ):
-                raise serializers.ValidationError({
-                    "encounter": (
-                        "An existing laboratory order cannot be moved "
-                        "to another encounter."
-                    )
-                })
-
-        encounter = attrs.get("encounter")
-        if encounter is None and self.instance is not None:
-            encounter = self.instance.encounter
-
-        if encounter is None:
-            raise serializers.ValidationError({
-                "encounter": "A valid encounter is required."
-            })
-
-        if not encounter.facility_id:
-            raise serializers.ValidationError({
-                "encounter": (
-                    "The encounter must have an assigned facility "
-                    "before laboratory operations can proceed."
-                )
-            })
-
-        if not encounter.doctor_id:
-            raise serializers.ValidationError({
-                "encounter": "The encounter must have an assigned doctor."
-            })
-
-        if encounter.doctor.facility_id != encounter.facility_id:
-            raise serializers.ValidationError({
-                "encounter": (
-                    "The encounter doctor must belong to the encounter facility."
-                )
-            })
-
-        facility_id = encounter.facility_id
-
-        # Analyzer mappings are optional for backward compatibility.
-        # When supplied, they must match the encounter facility and test.
-        items = attrs.get("items")
-        if items is not None:
-            for index, item in enumerate(items):
-                mapping = item.get("analyzer_test_mapping")
-                if mapping is None:
-                    continue
-
-                mapping = (
-                    LabAnalyzerTestMapping.objects.select_related(
-                        "analyzer", "test"
-                    ).filter(pk=mapping.pk).first()
-                )
-                errors = {}
-
-                if mapping is None:
-                    errors["analyzer_test_mapping"] = (
-                        "The selected analyzer test mapping does not exist."
-                    )
-                else:
-                    analyzer = mapping.analyzer
-
-                    if analyzer.facility_id != facility_id:
-                        errors["analyzer_test_mapping"] = (
-                            "The analyzer mapping must belong to the order's facility."
-                        )
-                    elif (
-                        not mapping.active
-                        or not analyzer.active
-                        or analyzer.status != "active"
-                        or mapping.configuration_status != "approved"
-                        or analyzer.configuration_status != "approved"
-                    ):
-                        errors["analyzer_test_mapping"] = (
-                            "The analyzer and its test mapping must both be "
-                            "active and approved before use."
-                        )
-                    elif mapping.test_id != item["test"].pk:
-                        errors["analyzer_test_mapping"] = (
-                            "The analyzer mapping must correspond to the selected test."
-                        )
-
-                if errors:
-                    raise serializers.ValidationError({
-                        "items": {index: errors}
-                    })
-
-        return attrs
-
 
 class LabAnalyzerTestMappingSerializer(serializers.ModelSerializer):
 

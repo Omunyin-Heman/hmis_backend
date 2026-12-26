@@ -1,3 +1,4 @@
+from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction, models
 from django.utils import timezone
 from rest_framework import serializers
@@ -198,6 +199,7 @@ def issue_stock(
             )
 
             remaining = quantity
+            total_cost = Decimal("0.00")
 
             for batch in batches:
                 if remaining == 0:
@@ -207,6 +209,8 @@ def issue_stock(
                     batch.quantity_available,
                     remaining,
                 )
+
+                total_cost += Decimal(deducted) * batch.unit_cost
 
                 batch.quantity_available -= deducted
                 batch.save(
@@ -231,10 +235,18 @@ def issue_stock(
                     )
                 })
 
+            unit_cost = (
+                total_cost / Decimal(quantity)
+            ).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP,
+            )
+
             StockLedger.objects.create(
                 item=item,
                 transaction_type=StockLedger.TransactionType.ISSUE,
                 quantity=-quantity,
+                cost_price=unit_cost,
                 reference=f"ISSUE-{issue.id}",
                 performed_by=issued_by,
                 facility=facility,

@@ -1,4 +1,5 @@
 from datetime import timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -401,6 +402,9 @@ class StockIssueBatchAllocationServiceTests(TestCase):
             10,
         )
 
+        second.unit_cost = "15.00"
+        second.save(update_fields=["unit_cost"])
+
         issue = self.issue(13)
 
         issue_item = issue.items.get(item=self.item)
@@ -429,6 +433,11 @@ class StockIssueBatchAllocationServiceTests(TestCase):
 
         self.assertEqual(ledger_entries.count(), 1)
         self.assertEqual(ledger_entries.get().quantity, -13)
+
+        self.assertEqual(
+            ledger_entries.get().cost_price,
+            Decimal("14.04"),
+        )
 
     def test_expired_batch_is_not_used(self):
         today = timezone.localdate()

@@ -579,8 +579,7 @@ class PurchaseOrderFromRequisitionSerializer(serializers.Serializer):
         return attrs
 
 class PurchaseOrderSerializer(serializers.ModelSerializer):
-    items = PurchaseOrderItemSerializer(many=True)
-
+    items = PurchaseOrderItemSerializer(many=True, allow_empty=False)
     ordered_by_name = serializers.SerializerMethodField()
 
     class Meta:
@@ -598,25 +597,87 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             return obj.ordered_by.get_full_name() or obj.ordered_by.email
         return None
 
+    def validate(self, attrs):
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        facility = getattr(user, "facility", None)
+
+        if not user or not user.is_authenticated:
+            raise serializers.ValidationError(
+                "An authenticated user is required."
+            )
+
+        if facility is None:
+            raise serializers.ValidationError(
+                "Your user account is not assigned to a facility."
+            )
+
+        if self.instance and "status" in attrs:
+            raise serializers.ValidationError({
+                "status": "Use the approval workflow to change purchase order status."
+            })
+
+        if not self.instance:
+            status = attrs.get("status", PurchaseOrder.Status.DRAFT)
+            allowed_statuses = (
+                PurchaseOrder.Status.DRAFT,
+                PurchaseOrder.Status.SUBMITTED,
+            )
+
+            if status not in allowed_statuses:
+                raise serializers.ValidationError({
+                    "status": "A purchase order can only be created as draft or submitted."
+                })
+
+        supplier = attrs.get("supplier")
+        if supplier is not None:
+            if supplier.facility_id != facility.id:
+                raise serializers.ValidationError({
+                    "supplier": "The supplier must belong to your facility."
+                })
+            if not supplier.is_active:
+                raise serializers.ValidationError({
+                    "supplier": "The selected supplier is inactive."
+                })
+
+        requisition = attrs.get("requisition")
+        if requisition is not None and requisition.facility_id != facility.id:
+            raise serializers.ValidationError({
+                "requisition": "The requisition must belong to your facility."
+            })
+
+        items = attrs.get("items", [])
+        for index, item_data in enumerate(items):
+            item = item_data.get("item")
+            if item is None or item.facility_id != facility.id:
+                raise serializers.ValidationError({
+                    "items": {
+                        index: "Every inventory item must belong to your facility."
+                    }
+                })
+
+        return attrs
+
+    @transaction.atomic
     def create(self, validated_data):
         items_data = validated_data.pop("items")
+
+        request = self.context["request"]
+        facility = request.user.facility
+
         validated_data.pop("facility", None)
-
-        request = self.context.get("request")
-        user = request.user if request else None
-
-        facility = validated_data.get("facility")
 
         order = PurchaseOrder.objects.create(
             **validated_data,
-            ordered_by=user,
+            facility=facility,
+            ordered_by=request.user,
         )
 
-        for item in items_data:
+        for item_data in items_data:
             PurchaseOrderItem.objects.create(
                 order=order,
                 facility=facility,
-                **item,
+                **item_data,
             )
 
         return order

@@ -14,6 +14,7 @@ from .models import (
     InventoryItem,
     PurchaseOrder,
     PurchaseOrderItem,
+    Supplier,
     StoreLocation,
     StockBatch,
     StockTransfer,
@@ -30,6 +31,7 @@ from .serializers import (
     StockReceiptSerializer,
     StockTransferSerializer,
     PurchaseRequisitionSerializer,
+    PurchaseOrderSerializer,
 )
 from .services import issue_stock
 from apps.hr.models import Department
@@ -1187,3 +1189,238 @@ class StockReceiptTenantRegressionTests(TestCase):
         )
         self.assertEqual(receipt_entries.count(), 1)
         self.assertEqual(receipt_entries.get().quantity, 2)
+
+class PurchaseOrderRegressionTests(TestCase):
+    def setUp(self):
+        suffix = uuid.uuid4().hex[:10].upper()
+
+        self.facility = Facility.objects.create(
+            name="Purchase Order Test Facility",
+            facility_code=f"PO-TEST-{suffix}",
+            type="Hospital",
+        )
+        self.other_facility = Facility.objects.create(
+            name="Other Purchase Order Facility",
+            facility_code=f"PO-OTHER-{suffix}",
+            type="Hospital",
+        )
+        self.user = User.objects.create_user(
+            email=f"po-admin-{suffix.lower()}@example.com",
+            password="Strong-Test-Password-123!",
+            facility=self.facility,
+            role="admin",
+        )
+        self.request = SimpleNamespace(user=self.user)
+
+        self.supplier = Supplier.objects.create(
+            facility=self.facility,
+            name=f"Test Supplier {suffix}",
+            supplier_code=f"SUP-{suffix}",
+            is_active=True,
+        )
+        self.item = InventoryItem.objects.create(
+            facility=self.facility,
+            name=f"Test Inventory Item {suffix}",
+            category=InventoryItem.Category.CONSUMABLE,
+            unit="piece",
+        )
+
+    def make_payload(self, **overrides):
+        payload = {
+            "order_no": f"PO-{uuid.uuid4().hex[:12].upper()}",
+            "supplier": self.supplier.pk,
+            "status": PurchaseOrder.Status.DRAFT,
+            "items": [
+                {
+                    "item": self.item.pk,
+                    "quantity": 5,
+                    "unit_price": "12.50",
+                }
+            ],
+        }
+        payload.update(overrides)
+        return payload
+
+    def make_serializer(self, payload):
+        return PurchaseOrderSerializer(
+            data=payload,
+            context={"request": self.request},
+        )
+
+    def test_creation_assigns_facility_to_order_and_items(self):
+        serializer = self.make_serializer(self.make_payload())
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        order = serializer.save()
+
+        self.assertEqual(order.facility_id, self.facility.id)
+        self.assertEqual(order.ordered_by_id, self.user.id)
+
+        order_item = order.items.get()
+        self.assertEqual(order_item.facility_id, self.facility.id)
+        self.assertEqual(order_item.item_id, self.item.id)
+
+    def test_creation_rejects_supplier_from_another_facility(self):
+        foreign_supplier = Supplier.objects.create(
+            facility=self.other_facility,
+            name=f"Foreign Supplier {uuid.uuid4().hex[:8]}",
+            supplier_code=f"FOREIGN-{uuid.uuid4().hex[:8]}",
+        )
+
+        serializer = self.make_serializer(
+            self.make_payload(supplier=foreign_supplier.pk)
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("supplier", serializer.errors)
+
+    def test_creation_rejects_inactive_supplier(self):
+        self.supplier.is_active = False
+        self.supplier.save(update_fields=["is_active"])
+
+        serializer = self.make_serializer(self.make_payload())
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("supplier", serializer.errors)
+
+    def test_creation_rejects_inventory_item_from_another_facility(self):
+        foreign_item = InventoryItem.objects.create(
+            facility=self.other_facility,
+            name=f"Foreign Item {uuid.uuid4().hex[:8]}",
+            category=InventoryItem.Category.CONSUMABLE,
+            unit="piece",
+        )
+
+        serializer = self.make_serializer(
+            self.make_payload(
+                items=[
+                    {
+                        "item": foreign_item.pk,
+                        "quantity": 2,
+                        "unit_price": "10.00",
+                    }
+                ]
+            )
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("items", serializer.errors)
+
+    def test_creation_rejects_later_workflow_statuses(self):
+        for status in (
+            PurchaseOrder.Status.APPROVED,
+            PurchaseOrder.Status.RECEIVED,
+            PurchaseOrder.Status.CANCELLED,
+        ):
+            with self.subTest(status=status):
+                serializer = self.make_serializer(
+                    self.make_payload(
+                        order_no=f"PO-{uuid.uuid4().hex[:12].upper()}",
+                        status=status,
+                    )
+                )
+
+                self.assertFalse(serializer.is_valid())
+                self.assertIn("status", serializer.errors)
+
+    def test_creation_rejects_empty_items(self):
+        serializer = self.make_serializer(
+            self.make_payload(items=[])
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("items", serializer.errors)
+
+    def test_approval_endpoint_approves_valid_order(self):
+        order = PurchaseOrder.objects.create(
+            facility=self.facility,
+            order_no=f"PO-{uuid.uuid4().hex[:12].upper()}",
+            supplier=self.supplier,
+            status=PurchaseOrder.Status.DRAFT,
+            ordered_by=self.user,
+        )
+        PurchaseOrderItem.objects.create(
+            facility=self.facility,
+            order=order,
+            item=self.item,
+            quantity=5,
+            unit_price=Decimal("12.50"),
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.patch(
+            f"/api/v1/supply-chain/orders/{order.pk}/approve/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, {"status": "approved"})
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, PurchaseOrder.Status.APPROVED)
+
+    def test_approval_endpoint_rejects_order_without_items(self):
+        order = PurchaseOrder.objects.create(
+            facility=self.facility,
+            order_no=f"PO-{uuid.uuid4().hex[:12].upper()}",
+            supplier=self.supplier,
+            status=PurchaseOrder.Status.DRAFT,
+            ordered_by=self.user,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.patch(
+            f"/api/v1/supply-chain/orders/{order.pk}/approve/"
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, PurchaseOrder.Status.DRAFT)
+
+    def test_approval_endpoint_rejects_already_approved_order(self):
+        order = PurchaseOrder.objects.create(
+            facility=self.facility,
+            order_no=f"PO-{uuid.uuid4().hex[:12].upper()}",
+            supplier=self.supplier,
+            status=PurchaseOrder.Status.APPROVED,
+            ordered_by=self.user,
+        )
+        PurchaseOrderItem.objects.create(
+            facility=self.facility,
+            order=order,
+            item=self.item,
+            quantity=5,
+            unit_price=Decimal("12.50"),
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.patch(
+            f"/api/v1/supply-chain/orders/{order.pk}/approve/"
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, PurchaseOrder.Status.APPROVED)
+
+    def test_approval_endpoint_cannot_access_another_facility_order(self):
+        foreign_order = PurchaseOrder.objects.create(
+            facility=self.other_facility,
+            order_no=f"PO-{uuid.uuid4().hex[:12].upper()}",
+            status=PurchaseOrder.Status.DRAFT,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.patch(
+            f"/api/v1/supply-chain/orders/{foreign_order.pk}/approve/"
+        )
+
+        self.assertEqual(response.status_code, 404)

@@ -563,9 +563,40 @@ class PurchaseOrderViewSet(FacilityScopedSupplyChainViewSet):
 
     @action(detail=True, methods=["patch"])
     def approve(self, request, pk=None):
-        order = self.get_object()
-        order.status = "approved"
-        order.save(update_fields=["status"])
+        with transaction.atomic():
+            order = self.get_queryset().select_for_update().get(
+                pk=self.get_object().pk
+            )
+
+            allowed_statuses = (
+                PurchaseOrder.Status.DRAFT,
+                PurchaseOrder.Status.SUBMITTED,
+            )
+
+            if order.status not in allowed_statuses:
+                return Response(
+                    {
+                        "detail": (
+                            "Only draft or submitted purchase orders "
+                            "can be approved."
+                        )
+                    },
+                    status=400,
+                )
+
+            if not order.items.exists():
+                return Response(
+                    {
+                        "detail": (
+                            "A purchase order must contain at least "
+                            "one item before approval."
+                        )
+                    },
+                    status=400,
+                )
+
+            order.status = PurchaseOrder.Status.APPROVED
+            order.save(update_fields=["status"])
 
         return Response({"status": "approved"})
 

@@ -1,9 +1,12 @@
+import uuid
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 from apps.core.models import Facility, User
@@ -30,7 +33,6 @@ from .serializers import (
 )
 from .services import issue_stock
 from apps.hr.models import Department
-
 
 class StockReceiptFacilityGuardTests(SimpleTestCase):
     def test_user_without_facility_gets_validation_error_not_attribute_error(self):
@@ -713,6 +715,198 @@ class PurchaseRequisitionCreationTests(TestCase):
                 requisition_no="REQ-NO-FACILITY"
             ).exists()
         )
+
+class PurchaseRequisitionApprovalTests(TestCase):
+    def setUp(self):
+        self.facility = Facility.objects.create(
+            name="Approval Test Facility",
+            facility_code=f"REQ-AP-{uuid.uuid4().hex[:8].upper()}",
+            type="Hospital",
+        )
+        self.user = User.objects.create_user(
+            email=f"requisition-approval-{uuid.uuid4().hex}@example.com",
+            password="Strong-Test-Password-123!",
+            facility=self.facility,
+            role="admin",
+        )
+        self.department = Department.objects.create(
+            facility=self.facility,
+            name="Pharmacy",
+        )
+        self.item = InventoryItem.objects.create(
+            facility=self.facility,
+            name="Approval Test Reagent",
+            category=InventoryItem.Category.REAGENT,
+            unit="kit",
+            reorder_level=1,
+        )
+
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def create_submitted_requisition(self, requisition_no):
+        requisition_no = (
+            f"{requisition_no}-{uuid.uuid4().hex[:8].upper()}"
+        )
+        requisition = PurchaseRequisition.objects.create(
+            facility=self.facility,
+            requisition_no=requisition_no,
+            department=self.department,
+            requested_by=self.user,
+            status=PurchaseRequisition.Status.SUBMITTED,
+            priority="normal",
+            justification="Approval regression test",
+        )
+        item = PurchaseRequisitionItem.objects.create(
+            facility=self.facility,
+            requisition=requisition,
+            item=self.item,
+            quantity_requested=5,
+        )
+        return requisition, item
+
+    def approve(self, requisition, item, quantity=3):
+        return self.client.post(
+            f"/api/v1/supply-chain/requisitions/{requisition.pk}/approve/",
+            {
+                "items": [
+                    {
+                        "requisition_item": item.pk,
+                        "quantity_approved": quantity,
+                    }
+                ]
+            },
+            format="json",
+        )
+
+    def reject(self, requisition):
+        return self.client.post(
+            f"/api/v1/supply-chain/requisitions/{requisition.pk}/reject/",
+            {"rejection_reason": "Insufficient justification"},
+            format="json",
+        )
+
+    def test_approval_locks_parent_and_items(self):
+        requisition, item = self.create_submitted_requisition(
+            "REQ-LOCK-001"
+        )
+
+        with CaptureQueriesContext(connection) as captured:
+            response = self.approve(requisition, item)
+
+        self.assertEqual(response.status_code, 200, response.data)
+
+        lock_queries = [
+            query["sql"]
+            for query in captured.captured_queries
+            if "FOR UPDATE" in query["sql"].upper()
+        ]
+
+        self.assertGreaterEqual(
+            len(lock_queries),
+            2,
+            "Approval should lock both the requisition and its items.",
+        )
+
+        requisition.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.APPROVED,
+        )
+        self.assertEqual(item.quantity_approved, 3)
+
+    def test_fractional_approval_quantity_is_rejected(self):
+        requisition, item = self.create_submitted_requisition(
+            "REQ-FRACTION-001"
+        )
+
+        response = self.approve(requisition, item, quantity=2.5)
+
+        self.assertEqual(response.status_code, 400)
+
+        requisition.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.SUBMITTED,
+        )
+        self.assertIsNone(item.quantity_approved)
+
+    def test_approval_cannot_overwrite_rejected_status(self):
+        requisition, item = self.create_submitted_requisition(
+            "REQ-STATUS-001"
+        )
+
+        reject_response = self.reject(requisition)
+        self.assertEqual(
+            reject_response.status_code,
+            200,
+            reject_response.data,
+        )
+
+        approval_response = self.approve(requisition, item)
+
+        self.assertEqual(approval_response.status_code, 400)
+
+        requisition.refresh_from_db()
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.REJECTED,
+        )
+
+    def test_rejection_cannot_overwrite_approved_status(self):
+        requisition, item = self.create_submitted_requisition(
+            "REQ-STATUS-002"
+        )
+
+        approval_response = self.approve(requisition, item)
+        self.assertEqual(
+            approval_response.status_code,
+            200,
+            approval_response.data,
+        )
+
+        rejection_response = self.reject(requisition)
+
+        self.assertEqual(rejection_response.status_code, 400)
+
+        requisition.refresh_from_db()
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.APPROVED,
+        )
+
+    def test_fractional_requisition_item_id_is_rejected(self):
+        requisition, item = self.create_submitted_requisition(
+            "REQ-FRACTION-ID-001"
+        )
+
+        response = self.client.post(
+            f"/api/v1/supply-chain/requisitions/{requisition.pk}/approve/",
+            {
+                "items": [
+                    {
+                        "requisition_item": item.pk + 0.5,
+                        "quantity_approved": 3,
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        requisition.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.SUBMITTED,
+        )
+        self.assertIsNone(item.quantity_approved)
 
 class StockReceiptTenantRegressionTests(TestCase):
     """Tenant and location isolation tests for stock receipt creation."""

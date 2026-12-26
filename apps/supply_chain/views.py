@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import PermissionDenied
 from django.db import transaction
+from decimal import Decimal, InvalidOperation
 from django.db.models import Sum
 from django.utils import timezone
 
@@ -190,16 +191,6 @@ class PurchaseRequisitionViewSet(FacilityScopedSupplyChainViewSet):
     def approve(self, request, pk=None):
         requisition = self.get_object()
 
-        if requisition.status != PurchaseRequisition.Status.SUBMITTED:
-            return Response(
-                {
-                    "detail": (
-                        "Only submitted requisitions can be approved."
-                    )
-                },
-                status=400,
-            )
-
         submitted_items = request.data.get("items")
 
         if not isinstance(submitted_items, list) or not submitted_items:
@@ -213,116 +204,176 @@ class PurchaseRequisitionViewSet(FacilityScopedSupplyChainViewSet):
                 status=400,
             )
 
-        requisition_items = list(
-            requisition.items.select_for_update().all()
-        )
-
-        if len(submitted_items) != len(requisition_items):
-            return Response(
-                {
-                    "items": (
-                        "Approved quantities must be provided for "
-                        "every requisition item."
-                    )
-                },
-                status=400,
-            )
-
-        item_map = {
-            item.id: item
-            for item in requisition_items
-        }
-
-        approved_item_ids = set()
-
-        for entry in submitted_items:
-            requisition_item_id = entry.get("requisition_item")
-            quantity_approved = entry.get("quantity_approved")
-
-            if requisition_item_id in approved_item_ids:
-                return Response(
-                    {
-                        "items": (
-                            "The same requisition item cannot be "
-                            "approved more than once."
-                        )
-                    },
-                    status=400,
-                )
-
-            requisition_item = item_map.get(requisition_item_id)
-
-            if requisition_item is None:
-                return Response(
-                    {
-                        "items": (
-                            f"Requisition item {requisition_item_id} "
-                            "does not belong to this requisition."
-                        )
-                    },
-                    status=400,
-                )
-
-            try:
-                quantity_approved = int(quantity_approved)
-            except (TypeError, ValueError):
-                return Response(
-                    {
-                        "items": (
-                            f"Invalid approved quantity for "
-                            f"requisition item {requisition_item.id}."
-                        )
-                    },
-                    status=400,
-                )
-
-            if quantity_approved < 1:
-                return Response(
-                    {
-                        "items": (
-                            f"Approved quantity for requisition item "
-                            f"{requisition_item.id} must be at least 1."
-                        )
-                    },
-                    status=400,
-                )
-
-            if quantity_approved > requisition_item.quantity_requested:
-                return Response(
-                    {
-                        "items": (
-                            f"Approved quantity for requisition item "
-                            f"{requisition_item.id} cannot exceed the "
-                            f"requested quantity "
-                            f"({requisition_item.quantity_requested})."
-                        )
-                    },
-                    status=400,
-                )
-
-            approved_item_ids.add(requisition_item_id)
-
-        if approved_item_ids != set(item_map.keys()):
-            return Response(
-                {
-                    "items": (
-                        "Approved quantities must be provided for "
-                        "every requisition item."
-                    )
-                },
-                status=400,
-            )
-
         with transaction.atomic():
-            for entry in submitted_items:
-                requisition_item = item_map[
-                    entry["requisition_item"]
-                ]
+            requisition = (
+                PurchaseRequisition.objects
+                .select_for_update()
+                .get(
+                    pk=requisition.pk,
+                    facility=request.user.facility,
+                )
+            )
 
-                requisition_item.quantity_approved = int(
-                    entry["quantity_approved"]
+            if requisition.status != PurchaseRequisition.Status.SUBMITTED:
+                return Response(
+                    {
+                        "detail": (
+                            "Only submitted requisitions can be approved."
+                        )
+                    },
+                    status=400,
                 )
 
+            requisition_items = list(
+                requisition.items.select_for_update().all()
+            )
+
+            if len(submitted_items) != len(requisition_items):
+                return Response(
+                    {
+                        "items": (
+                            "Approved quantities must be provided for "
+                            "every requisition item."
+                        )
+                    },
+                    status=400,
+                )
+
+            item_map = {
+                item.id: item
+                for item in requisition_items
+            }
+
+            approved_quantities = {}
+            approved_item_ids = set()
+
+            for entry in submitted_items:
+                if not isinstance(entry, dict):
+                    return Response(
+                        {"items": "Each approved item must be an object."},
+                        status=400,
+                    )
+
+                raw_item_id = entry.get("requisition_item")
+
+                if isinstance(raw_item_id, bool):
+                    return Response(
+                        {"items": "Invalid requisition item ID."},
+                        status=400,
+                    )
+
+                try:
+                    decimal_item_id = Decimal(str(raw_item_id))
+
+                    if (
+                        not decimal_item_id.is_finite()
+                        or decimal_item_id != decimal_item_id.to_integral_value()
+                    ):
+                        raise InvalidOperation
+
+                    requisition_item_id = int(decimal_item_id)
+
+                except (InvalidOperation, TypeError, ValueError, OverflowError):
+                    return Response(
+                        {
+                            "items": (
+                                f"Invalid requisition item ID: {raw_item_id}."
+                            )
+                        },
+                        status=400,
+                    )
+
+                if requisition_item_id in approved_item_ids:
+                    return Response(
+                        {
+                            "items": (
+                                "The same requisition item cannot be "
+                                "approved more than once."
+                            )
+                        },
+                        status=400,
+                    )
+
+                requisition_item = item_map.get(requisition_item_id)
+
+                if requisition_item is None:
+                    return Response(
+                        {
+                            "items": (
+                                f"Requisition item {raw_item_id} "
+                                "does not belong to this requisition."
+                            )
+                        },
+                        status=400,
+                    )
+
+                raw_quantity = entry.get("quantity_approved")
+
+                try:
+                    decimal_quantity = Decimal(str(raw_quantity))
+
+                    if (
+                        isinstance(raw_quantity, bool)
+                        or not decimal_quantity.is_finite()
+                        or decimal_quantity != decimal_quantity.to_integral_value()
+                    ):
+                        raise InvalidOperation
+
+                    quantity_approved = int(decimal_quantity)
+
+                except (InvalidOperation, TypeError, ValueError, OverflowError):
+                    return Response(
+                        {
+                            "items": (
+                                f"Invalid approved quantity for "
+                                f"requisition item {requisition_item.id}. "
+                                "A whole number is required."
+                            )
+                        },
+                        status=400,
+                    )
+
+                if quantity_approved < 1:
+                    return Response(
+                        {
+                            "items": (
+                                f"Approved quantity for requisition item "
+                                f"{requisition_item.id} must be at least 1."
+                            )
+                        },
+                        status=400,
+                    )
+
+                if quantity_approved > requisition_item.quantity_requested:
+                    return Response(
+                        {
+                            "items": (
+                                f"Approved quantity for requisition item "
+                                f"{requisition_item.id} cannot exceed the "
+                                f"requested quantity "
+                                f"({requisition_item.quantity_requested})."
+                            )
+                        },
+                        status=400,
+                    )
+
+                approved_item_ids.add(requisition_item_id)
+                approved_quantities[requisition_item_id] = quantity_approved
+
+            if approved_item_ids != set(item_map.keys()):
+                return Response(
+                    {
+                        "items": (
+                            "Approved quantities must be provided for "
+                            "every requisition item."
+                        )
+                    },
+                    status=400,
+                )
+
+            for item_id, quantity in approved_quantities.items():
+                requisition_item = item_map[item_id]
+                requisition_item.quantity_approved = quantity
                 requisition_item.save(
                     update_fields=["quantity_approved"]
                 )
@@ -365,16 +416,6 @@ class PurchaseRequisitionViewSet(FacilityScopedSupplyChainViewSet):
     def reject(self, request, pk=None):
         requisition = self.get_object()
 
-        if requisition.status != PurchaseRequisition.Status.SUBMITTED:
-            return Response(
-                {
-                    "detail": (
-                        "Only submitted requisitions can be rejected."
-                    )
-                },
-                status=400,
-            )
-
         rejection_reason = str(
             request.data.get("rejection_reason") or ""
         ).strip()
@@ -389,27 +430,46 @@ class PurchaseRequisitionViewSet(FacilityScopedSupplyChainViewSet):
                 status=400,
             )
 
-        requisition.status = PurchaseRequisition.Status.REJECTED
-        requisition.rejection_reason = rejection_reason
-        requisition.approved_by = None
-        requisition.approved_at = None
+        with transaction.atomic():
+            requisition = (
+                PurchaseRequisition.objects
+                .select_for_update()
+                .get(
+                    pk=requisition.pk,
+                    facility=request.user.facility,
+                )
+            )
 
-        requisition.save(
-            update_fields=[
-                "status",
-                "rejection_reason",
-                "approved_by",
-                "approved_at",
-                "updated_at",
-            ]
-        )
+            if requisition.status != PurchaseRequisition.Status.SUBMITTED:
+                return Response(
+                    {
+                        "detail": (
+                            "Only submitted requisitions can be rejected."
+                        )
+                    },
+                    status=400,
+                )
+
+            requisition.status = PurchaseRequisition.Status.REJECTED
+            requisition.rejection_reason = rejection_reason
+            requisition.approved_by = None
+            requisition.approved_at = None
+
+            requisition.save(
+                update_fields=[
+                    "status",
+                    "rejection_reason",
+                    "approved_by",
+                    "approved_at",
+                    "updated_at",
+                ]
+            )
 
         return Response({
             "status": requisition.status,
             "requisition_no": requisition.requisition_no,
             "rejection_reason": requisition.rejection_reason,
         })
-
 
     @action(detail=True, methods=["post"])
     def convert(self, request, pk=None):
@@ -636,9 +696,3 @@ class StockLedgerViewSet(viewsets.ReadOnlyModelViewSet):
             .select_related("item", "performed_by")
             .order_by("-created_at")
         )
-
-
-
-
-
-

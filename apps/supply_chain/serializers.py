@@ -371,19 +371,33 @@ class PurchaseRequisitionSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         items_data = validated_data.pop("items")
-        validated_data.pop("facility", None)
 
         request = self.context.get("request")
         user = request.user if request else None
         facility = getattr(user, "facility", None)
 
-        return issue_stock(
-            facility=facility,
-            location=validated_data["location"],
-            items=items_data,
-            issued_by=user,
-            issued_to=validated_data["issued_to"],
-        )
+        if facility is None:
+            raise serializers.ValidationError(
+                "Your user account is not assigned to a facility."
+            )
+
+        with transaction.atomic():
+            requisition = PurchaseRequisition.objects.create(
+                **validated_data,
+                facility=facility,
+                requested_by=user,
+            )
+
+            PurchaseRequisitionItem.objects.bulk_create([
+                PurchaseRequisitionItem(
+                    facility=facility,
+                    requisition=requisition,
+                    **item_data,
+                )
+                for item_data in items_data
+            ])
+
+        return requisition
 
 # ============================================================
 # PURCHASE ORDERS

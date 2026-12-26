@@ -18,11 +18,18 @@ from .models import (
     StockLedger,
     StockIssue,
     StockIssueBatchAllocation,
+    PurchaseRequisition,
+    PurchaseRequisitionItem,
 )
 from rest_framework.exceptions import ValidationError
 
-from .serializers import StockReceiptSerializer, StockTransferSerializer
+from .serializers import (
+    StockReceiptSerializer,
+    StockTransferSerializer,
+    PurchaseRequisitionSerializer,
+)
 from .services import issue_stock
+from apps.hr.models import Department
 
 
 class StockReceiptFacilityGuardTests(SimpleTestCase):
@@ -611,6 +618,101 @@ class StockIssueBatchAllocationServiceTests(TestCase):
             before_allocations,
         )
         self.assertEqual(StockLedger.objects.count(), before_ledger)
+
+class PurchaseRequisitionCreationTests(TestCase):
+    def setUp(self):
+        self.facility = Facility.objects.create(
+            name="Requisition Test Facility",
+            facility_code="REQ-TEST-001",
+            type="Hospital",
+        )
+
+        self.user = User.objects.create_user(
+            email="requisition-test@example.com",
+            password="Strong-Test-Password-123!",
+            facility=self.facility,
+            role="admin",
+        )
+
+        self.department = Department.objects.create(
+            facility=self.facility,
+            name="Pharmacy",
+        )
+
+        self.item = InventoryItem.objects.create(
+            facility=self.facility,
+            name="Requisition Test Reagent",
+            category=InventoryItem.Category.REAGENT,
+            unit="kit",
+            reorder_level=1,
+        )
+
+        self.request = SimpleNamespace(user=self.user)
+
+    def test_create_requisition_saves_parent_and_items(self):
+        serializer = PurchaseRequisitionSerializer(
+            data={
+                "requisition_no": "REQ-TEST-001",
+                "department": self.department.id,
+                "priority": "normal",
+                "justification": "Routine stock replenishment",
+                "items": [
+                    {
+                        "item": self.item.id,
+                        "quantity_requested": 5,
+                        "notes": "Urgent replenishment",
+                    }
+                ],
+            },
+            context={"request": self.request},
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        requisition = serializer.save()
+
+        self.assertEqual(requisition.facility, self.facility)
+        self.assertEqual(requisition.requested_by, self.user)
+        self.assertEqual(requisition.status, PurchaseRequisition.Status.DRAFT)
+
+        self.assertEqual(requisition.items.count(), 1)
+
+        requisition_item = requisition.items.get()
+
+        self.assertEqual(requisition_item.facility, self.facility)
+        self.assertEqual(requisition_item.item, self.item)
+        self.assertEqual(requisition_item.quantity_requested, 5)
+
+    def test_create_requisition_rejects_user_without_facility(self):
+        user_without_facility = User.objects.create_user(
+            email="requisition-no-facility@example.com",
+            password="Strong-Test-Password-123!",
+            role="admin",
+        )
+
+        serializer = PurchaseRequisitionSerializer(
+            context={
+                "request": SimpleNamespace(user=user_without_facility)
+            }
+        )
+
+        with self.assertRaises(ValidationError) as raised:
+            serializer.create({
+                "requisition_no": "REQ-NO-FACILITY",
+                "department": self.department,
+                "items": [],
+            })
+
+        self.assertIn(
+            "not assigned to a facility",
+            str(raised.exception),
+        )
+
+        self.assertFalse(
+            PurchaseRequisition.objects.filter(
+                requisition_no="REQ-NO-FACILITY"
+            ).exists()
+        )
 
 class StockReceiptTenantRegressionTests(TestCase):
     """Tenant and location isolation tests for stock receipt creation."""

@@ -1191,6 +1191,7 @@ class StockReceiptSerializer(serializers.ModelSerializer):
             "received_by",
             "receipt_date",
             "received_by_name",
+            "status",
         )
 
     def get_received_by_name(self, obj):

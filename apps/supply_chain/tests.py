@@ -982,7 +982,7 @@ class StockReceiptTenantRegressionTests(TestCase):
             unit_cost="12.50",
         )
 
-    def create_receipt(self, order, batch_number):
+    def create_receipt(self, order, batch_number, unit_cost="12.50"):
         expiry_date = timezone.localdate() + timedelta(days=90)
         serializer = StockReceiptSerializer(
             context={"request": self.request}
@@ -995,7 +995,7 @@ class StockReceiptTenantRegressionTests(TestCase):
                 "quantity_received": 2,
                 "batch_number": batch_number,
                 "expiry_date": expiry_date,
-                "unit_cost": "12.50",
+                "unit_cost": unit_cost,
             }],
         })
 
@@ -1189,6 +1189,201 @@ class StockReceiptTenantRegressionTests(TestCase):
         )
         self.assertEqual(receipt_entries.count(), 1)
         self.assertEqual(receipt_entries.get().quantity, 2)
+
+    def test_receipt_serializer_ignores_client_status_changes(self):
+        order = self.make_purchase_order(
+            self.item,
+            "RCPT-STATUS-READONLY-001",
+        )
+        receipt = self.create_receipt(
+            order,
+            "STATUS-READONLY-BATCH",
+        )
+
+        serializer = StockReceiptSerializer(
+            instance=receipt,
+            data={"status": "rejected"},
+            partial=True,
+            context={"request": self.request},
+        )
+
+        self.assertTrue(serializer.fields["status"].read_only)
+        self.assertNotIn(
+            "status",
+            serializer.to_internal_value({"status": "rejected"}),
+        )
+
+    def test_receipt_api_blocks_normal_updates_and_deletion(self):
+        order = self.make_purchase_order(
+            self.item,
+            "RCPT-API-IMMUTABLE-001",
+        )
+        receipt = self.create_receipt(
+            order,
+            "API-IMMUTABLE-BATCH",
+        )
+        receipt_item = receipt.items.get()
+        batch = receipt_item.batch
+        ledger_reference = (
+            f"PO-{order.order_no}-Receipt-{receipt.id}"
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = f"/api/v1/supply-chain/receipts/{receipt.id}/"
+
+        responses = (
+            client.put(url, {"status": "rejected"}, format="json"),
+            client.patch(url, {"status": "rejected"}, format="json"),
+            client.delete(url),
+        )
+
+        for response in responses:
+            self.assertEqual(response.status_code, 405)
+
+        receipt.refresh_from_db()
+        batch.refresh_from_db()
+
+        self.assertEqual(receipt.status, receipt.Status.RECEIVED)
+        self.assertEqual(batch.quantity_received, 2)
+        self.assertEqual(batch.quantity_available, 2)
+        self.assertEqual(
+            StockLedger.objects.filter(
+                transaction_type=StockLedger.TransactionType.RECEIPT,
+                reference=ledger_reference,
+            ).count(),
+            1,
+        )
+
+    def test_receipt_verification_succeeds_only_once(self):
+        order = self.make_purchase_order(
+            self.item,
+            "RCPT-VERIFY-ONCE-001",
+        )
+        receipt = self.create_receipt(
+            order,
+            "VERIFY-ONCE-BATCH",
+        )
+        batch = receipt.items.get().batch
+        ledger_reference = (
+            f"PO-{order.order_no}-Receipt-{receipt.id}"
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = (
+            f"/api/v1/supply-chain/receipts/"
+            f"{receipt.id}/verify/"
+        )
+
+        first_response = client.patch(url, {}, format="json")
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(first_response.data, {"status": "verified"})
+
+        second_response = client.patch(url, {}, format="json")
+        self.assertEqual(second_response.status_code, 409)
+
+        receipt.refresh_from_db()
+        batch.refresh_from_db()
+
+        self.assertEqual(receipt.status, receipt.Status.VERIFIED)
+        self.assertEqual(batch.quantity_received, 2)
+        self.assertEqual(batch.quantity_available, 2)
+        self.assertEqual(
+            StockLedger.objects.filter(
+                transaction_type=StockLedger.TransactionType.RECEIPT,
+                reference=ledger_reference,
+            ).count(),
+            1,
+        )
+
+    def test_rejected_receipt_cannot_be_verified(self):
+        order = self.make_purchase_order(
+            self.item,
+            "RCPT-VERIFY-REJECTED-001",
+        )
+        receipt = self.create_receipt(
+            order,
+            "VERIFY-REJECTED-BATCH",
+        )
+        receipt.status = receipt.Status.REJECTED
+        receipt.save(update_fields=["status"])
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = (
+            f"/api/v1/supply-chain/receipts/"
+            f"{receipt.id}/verify/"
+        )
+
+        response = client.patch(url, {}, format="json")
+
+        self.assertEqual(response.status_code, 409)
+
+        receipt.refresh_from_db()
+        self.assertEqual(receipt.status, receipt.Status.REJECTED)
+
+
+    def test_receipt_preserves_existing_batch_cost_and_records_incoming_cost(self):
+        batch = self.make_batch(
+            self.destination,
+            "COST-CONSISTENCY-BATCH",
+        )
+        order = self.make_purchase_order(
+            self.item,
+            "RCPT-COST-CONSISTENCY-001",
+        )
+
+        receipt = self.create_receipt(
+            order,
+            "COST-CONSISTENCY-BATCH",
+            unit_cost="15.00",
+        )
+
+        batch.refresh_from_db()
+        receipt_entry = StockLedger.objects.get(
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            reference=f"PO-{order.order_no}-Receipt-{receipt.id}",
+        )
+
+        self.assertEqual(batch.quantity_received, 7)
+        self.assertEqual(batch.quantity_available, 7)
+        self.assertEqual(batch.unit_cost, Decimal("12.50"))
+        self.assertEqual(receipt_entry.quantity, 2)
+        self.assertEqual(receipt_entry.cost_price, Decimal("15.00"))
+
+    def test_inventory_valuation_uses_stored_batch_cost(self):
+        batch = self.make_batch(
+            self.destination,
+            "VALUATION-STORED-COST-BATCH",
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.get(
+            "/api/v1/supply-chain/stock/valuation/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        valued_batch = next(
+            row for row in response.data["batches"]
+            if row["batch_id"] == batch.id
+        )
+
+        self.assertEqual(
+            Decimal(str(valued_batch["unit_cost"])),
+            Decimal("12.50"),
+        )
+        self.assertEqual(
+            Decimal(str(valued_batch["stock_value"])),
+            Decimal("62.50"),
+        )
+        self.assertEqual(
+            Decimal(str(response.data["total_inventory_value"])),
+            Decimal("62.50"),
+        )
 
 class PurchaseOrderRegressionTests(TestCase):
     def setUp(self):

@@ -1,8 +1,8 @@
-from rest_framework import viewsets
+from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import MethodNotAllowed, PermissionDenied
 from django.db import transaction
 from decimal import Decimal, InvalidOperation
 from django.db.models import Sum
@@ -605,11 +605,36 @@ class StockReceiptViewSet(FacilityScopedSupplyChainViewSet):
     queryset = StockReceipt.objects.all()
     serializer_class = StockReceiptSerializer
 
+    def update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PUT")
+
+    def partial_update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PATCH")
+
+    def destroy(self, request, *args, **kwargs):
+        raise MethodNotAllowed("DELETE")
+
     @action(detail=True, methods=["patch"])
     def verify(self, request, pk=None):
-        receipt = self.get_object()
-        receipt.status = "verified"
-        receipt.save(update_fields=["status"])
+        with transaction.atomic():
+            receipt = self.get_object()
+            receipt = (
+                StockReceipt.objects
+                .select_for_update()
+                .get(
+                    pk=receipt.pk,
+                    facility=self.get_user_facility(),
+                )
+            )
+
+            if receipt.status != StockReceipt.Status.RECEIVED:
+                return Response(
+                    {"detail": "Only received receipts can be verified."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            receipt.status = StockReceipt.Status.VERIFIED
+            receipt.save(update_fields=["status"])
 
         return Response({"status": "verified"})
 

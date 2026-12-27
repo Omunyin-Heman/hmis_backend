@@ -1641,6 +1641,7 @@ class StockIssueSerializer(serializers.ModelSerializer):
             "issued_by",
             "issue_date",
             "issued_by_name",
+            "status",
         )
 
     def get_issued_by_name(self, obj):

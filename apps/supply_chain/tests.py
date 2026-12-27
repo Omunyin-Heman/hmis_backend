@@ -32,6 +32,7 @@ from .serializers import (
     StockTransferSerializer,
     PurchaseRequisitionSerializer,
     PurchaseOrderSerializer,
+    StockIssueSerializer,
 )
 from .services import issue_stock
 from apps.hr.models import Department
@@ -738,6 +739,110 @@ class StockIssueBatchAllocationServiceTests(TestCase):
             before_allocations,
         )
         self.assertEqual(StockLedger.objects.count(), before_ledger)
+
+    def test_stock_issue_status_is_read_only(self):
+        serializer = StockIssueSerializer()
+
+        self.assertTrue(
+            serializer.fields["status"].read_only
+        )
+
+    def test_api_rejects_patch_put_and_delete_without_changing_stock(self):
+        batch = self.make_batch(
+            "ALLOC-API-LIFECYCLE",
+            timezone.localdate() + timedelta(days=10),
+            10,
+        )
+
+        issue = self.issue(4)
+        batch.refresh_from_db()
+
+        client = APIClient()
+
+        client.force_authenticate(user=self.user)
+
+        url = f"/api/v1/supply-chain/issues/{issue.pk}/"
+
+        before_batch_quantity = batch.quantity_available
+        before_issue_items = list(
+            issue.items.values_list("item_id", "quantity_issued")
+        )
+        before_allocations = list(
+            StockIssueBatchAllocation.objects.filter(
+                issue_item__issue=issue
+            ).values_list(
+                "batch_id",
+                "quantity_issued",
+            )
+        )
+        before_ledger = list(
+            StockLedger.objects.filter(
+                reference=f"ISSUE-{issue.id}",
+                transaction_type=StockLedger.TransactionType.ISSUE,
+            ).values_list(
+                "id",
+                "quantity",
+                "cost_price",
+            )
+        )
+
+        patch_response = client.patch(
+            url,
+            {"status": "cancelled"},
+            format="json",
+        )
+        put_response = client.put(
+            url,
+            {"status": "cancelled"},
+            format="json",
+        )
+        delete_response = client.delete(url)
+
+        self.assertEqual(patch_response.status_code, 405)
+        self.assertEqual(put_response.status_code, 405)
+        self.assertEqual(delete_response.status_code, 405)
+
+        issue.refresh_from_db()
+        batch.refresh_from_db()
+
+        self.assertEqual(issue.status, "issued")
+        self.assertEqual(
+            batch.quantity_available,
+            before_batch_quantity,
+        )
+        self.assertEqual(
+            list(
+                issue.items.values_list(
+                    "item_id",
+                    "quantity_issued",
+                )
+            ),
+            before_issue_items,
+        )
+        self.assertEqual(
+            list(
+                StockIssueBatchAllocation.objects.filter(
+                    issue_item__issue=issue
+                ).values_list(
+                    "batch_id",
+                    "quantity_issued",
+                )
+            ),
+            before_allocations,
+        )
+        self.assertEqual(
+            list(
+                StockLedger.objects.filter(
+                    reference=f"ISSUE-{issue.id}",
+                    transaction_type=StockLedger.TransactionType.ISSUE,
+                ).values_list(
+                    "id",
+                    "quantity",
+                    "cost_price",
+                )
+            ),
+            before_ledger,
+        )
 
 
 class PurchaseRequisitionCreationTests(TestCase):

@@ -643,6 +643,15 @@ class StockIssueViewSet(FacilityScopedSupplyChainViewSet):
     queryset = StockIssue.objects.all()
     serializer_class = StockIssueSerializer
 
+    def update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PUT")
+
+    def partial_update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PATCH")
+
+    def destroy(self, request, *args, **kwargs):
+        raise MethodNotAllowed("DELETE")
+
 class StockTransferViewSet(FacilityScopedSupplyChainViewSet):
     queryset = StockTransfer.objects.all()
     serializer_class = StockTransferSerializer

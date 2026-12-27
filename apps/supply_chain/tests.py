@@ -516,6 +516,109 @@ class StockIssueBatchAllocationServiceTests(TestCase):
             issued_to="Laboratory",
         )
 
+    def test_receipt_batches_are_consumed_by_fefo_with_ledger_reconciliation(self):
+        order = PurchaseOrder.objects.create(
+            facility=self.facility,
+            order_no=f"PO-FEFO-{uuid.uuid4().hex[:8].upper()}",
+            status=PurchaseOrder.Status.APPROVED,
+            ordered_by=self.user,
+        )
+        PurchaseOrderItem.objects.create(
+            facility=self.facility,
+            order=order,
+            item=self.item,
+            quantity=10,
+            unit_price="12.50",
+        )
+
+        today = timezone.localdate()
+
+        def receive(batch_number, expiry_date):
+            return StockReceiptSerializer(
+                context={"request": SimpleNamespace(user=self.user)}
+            ).create({
+                "purchase_order": order,
+                "location": self.location,
+                "items": [{
+                    "item": self.item,
+                    "quantity_received": 5,
+                    "batch_number": batch_number,
+                    "expiry_date": expiry_date,
+                    "unit_cost": "12.50",
+                }],
+            })
+
+        first_receipt = receive(
+            "FEFO-EARLY-BATCH",
+            today + timedelta(days=10),
+        )
+        second_receipt = receive(
+            "FEFO-LATE-BATCH",
+            today + timedelta(days=20),
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, PurchaseOrder.Status.RECEIVED)
+
+        first_batch = first_receipt.items.get().batch
+        second_batch = second_receipt.items.get().batch
+
+        issue = self.issue(7)
+
+        first_batch.refresh_from_db()
+        second_batch.refresh_from_db()
+
+        issue_item = issue.items.get(item=self.item)
+        allocations = list(
+            StockIssueBatchAllocation.objects
+            .filter(issue_item=issue_item)
+            .order_by("batch__expiry_date")
+        )
+
+        self.assertEqual(
+            [(allocation.batch_id, allocation.quantity_issued)
+             for allocation in allocations],
+            [(first_batch.id, 5), (second_batch.id, 2)],
+        )
+
+        self.assertEqual(first_batch.quantity_available, 0)
+        self.assertEqual(second_batch.quantity_available, 3)
+
+        receipt_ledger = StockLedger.objects.filter(
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            reference__in=[
+                f"PO-{order.order_no}-Receipt-{first_receipt.id}",
+                f"PO-{order.order_no}-Receipt-{second_receipt.id}",
+            ],
+        )
+
+        issue_ledger = StockLedger.objects.get(
+            transaction_type=StockLedger.TransactionType.ISSUE,
+            reference=f"ISSUE-{issue.id}",
+        )
+
+        self.assertEqual(receipt_ledger.count(), 2)
+        self.assertEqual(
+            sum(entry.quantity for entry in receipt_ledger),
+            10,
+        )
+        self.assertEqual(issue_ledger.quantity, -7)
+        self.assertEqual(issue_ledger.cost_price, Decimal("12.50"))
+
+        self.assertEqual(
+            sum(entry.quantity for entry in receipt_ledger)
+            + issue_ledger.quantity,
+            3,
+        )
+        self.assertEqual(
+            sum(
+                entry.quantity * entry.cost_price
+                for entry in receipt_ledger
+            )
+            + issue_ledger.quantity * issue_ledger.cost_price,
+            Decimal("37.50"),
+        )
+
     def test_issue_records_exact_allocations_across_multiple_batches(self):
         today = timezone.localdate()
 
@@ -1132,6 +1235,217 @@ class PurchaseRequisitionApprovalTests(TestCase):
         )
         self.assertIsNone(item.quantity_approved)
 
+
+    def test_approved_requisition_converts_to_linked_purchase_order(self):
+        requisition, requisition_item = self.create_submitted_requisition(
+            "REQ-CONVERT-001"
+        )
+
+        approval_response = self.approve(
+            requisition,
+            requisition_item,
+            quantity=3,
+        )
+        self.assertEqual(
+            approval_response.status_code,
+            200,
+            approval_response.data,
+        )
+
+        supplier = Supplier.objects.create(
+            facility=self.facility,
+            name="Integration Test Supplier",
+            supplier_code=f"SUP-{uuid.uuid4().hex[:8].upper()}",
+        )
+
+        order_no = f"PO-CONVERT-{uuid.uuid4().hex[:8].upper()}"
+
+        conversion_response = self.client.post(
+            f"/api/v1/supply-chain/requisitions/{requisition.pk}/convert/",
+            {
+                "order_no": order_no,
+                "supplier": supplier.pk,
+                "items": [
+                    {
+                        "requisition_item": requisition_item.pk,
+                        "quantity": 3,
+                        "unit_price": "125.50",
+                    }
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            conversion_response.status_code,
+            201,
+            conversion_response.data,
+        )
+
+        requisition.refresh_from_db()
+        requisition_item.refresh_from_db()
+
+        order = PurchaseOrder.objects.get(order_no=order_no)
+        order_item = PurchaseOrderItem.objects.get(order=order)
+
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.CONVERTED,
+        )
+        self.assertEqual(
+            requisition_item.quantity_approved,
+            3,
+        )
+        self.assertEqual(order.facility, self.facility)
+        self.assertEqual(order.requisition, requisition)
+        self.assertEqual(order.supplier, supplier)
+        self.assertEqual(order.ordered_by, self.user)
+        self.assertEqual(order.status, PurchaseOrder.Status.DRAFT)
+        self.assertEqual(order_item.facility, self.facility)
+        self.assertEqual(order_item.item, self.item)
+        self.assertEqual(order_item.quantity, 3)
+        self.assertEqual(order_item.unit_price, Decimal("125.50"))
+
+
+    def test_end_to_end_requisition_to_purchase_order_and_stock_receipt(self):
+        requisition, requisition_item = self.create_submitted_requisition(
+            "REQ-E2E-001"
+        )
+
+        approval_response = self.approve(
+            requisition,
+            requisition_item,
+            quantity=5,
+        )
+        self.assertEqual(
+            approval_response.status_code,
+            200,
+            approval_response.data,
+        )
+
+        supplier = Supplier.objects.create(
+            facility=self.facility,
+            name="End-to-End Integration Supplier",
+            supplier_code=f"E2E-SUP-{uuid.uuid4().hex[:8].upper()}",
+        )
+        order_no = f"PO-E2E-{uuid.uuid4().hex[:8].upper()}"
+
+        conversion_response = self.client.post(
+            f"/api/v1/supply-chain/requisitions/{requisition.pk}/convert/",
+            {
+                "order_no": order_no,
+                "supplier": supplier.pk,
+                "items": [
+                    {
+                        "requisition_item": requisition_item.pk,
+                        "quantity": 5,
+                        "unit_price": "125.50",
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(
+            conversion_response.status_code,
+            201,
+            conversion_response.data,
+        )
+
+        order = PurchaseOrder.objects.get(order_no=order_no)
+        self.assertEqual(order.status, PurchaseOrder.Status.DRAFT)
+
+        order_approval_response = self.client.patch(
+            f"/api/v1/supply-chain/orders/{order.pk}/approve/",
+            {},
+            format="json",
+        )
+        self.assertEqual(
+            order_approval_response.status_code,
+            200,
+            order_approval_response.data,
+        )
+
+        location = StoreLocation.objects.create(
+            facility=self.facility,
+            name="E2E Main Store",
+            code=f"E2E-{uuid.uuid4().hex[:8].upper()}",
+            location_type=StoreLocation.LocationType.MAIN_STORE,
+        )
+        batch_number = f"E2E-BATCH-{uuid.uuid4().hex[:8].upper()}"
+        expiry_date = (
+            timezone.localdate() + timedelta(days=180)
+        )
+
+        receipt_response = self.client.post(
+            "/api/v1/supply-chain/receipts/",
+            {
+                "purchase_order": order.pk,
+                "location": location.pk,
+                "items": [
+                    {
+                        "item": self.item.pk,
+                        "quantity_received": 5,
+                        "batch_number": batch_number,
+                        "expiry_date": expiry_date.isoformat(),
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(
+            receipt_response.status_code,
+            201,
+            receipt_response.data,
+        )
+
+        requisition.refresh_from_db()
+        requisition_item.refresh_from_db()
+        order.refresh_from_db()
+
+        batch = StockBatch.objects.get(
+            facility=self.facility,
+            item=self.item,
+            location=location,
+            batch_number=batch_number,
+        )
+
+        self.assertEqual(
+            requisition.status,
+            PurchaseRequisition.Status.CONVERTED,
+        )
+        self.assertEqual(requisition_item.quantity_approved, 5)
+        self.assertEqual(order.facility, self.facility)
+        self.assertEqual(order.requisition, requisition)
+        self.assertEqual(order.supplier, supplier)
+        self.assertEqual(order.status, PurchaseOrder.Status.RECEIVED)
+
+        self.assertEqual(batch.quantity_received, 5)
+        self.assertEqual(batch.quantity_available, 5)
+        self.assertEqual(batch.unit_cost, Decimal("125.50"))
+
+        receipt_id = receipt_response.data["id"]
+        ledger_reference = f"PO-{order.order_no}-Receipt-{receipt_id}"
+        ledger_entries = StockLedger.objects.filter(
+            facility=self.facility,
+            item=self.item,
+            location=location,
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            reference=ledger_reference,
+        )
+
+        self.assertEqual(ledger_entries.count(), 1)
+        ledger_entry = ledger_entries.get()
+        self.assertEqual(ledger_entry.quantity, 5)
+        self.assertEqual(
+            ledger_entry.cost_price,
+            Decimal("125.50"),
+        )
+        self.assertEqual(
+            ledger_entry.quantity * ledger_entry.cost_price,
+            Decimal("627.50"),
+        )
+        self.assertEqual(ledger_entry.performed_by, self.user)
+
 class StockReceiptTenantRegressionTests(TestCase):
     """Tenant and location isolation tests for stock receipt creation."""
 
@@ -1606,6 +1920,186 @@ class StockReceiptTenantRegressionTests(TestCase):
             Decimal(str(response.data["total_inventory_value"])),
             Decimal("62.50"),
         )
+
+    def test_partial_and_final_receipts_reconcile_po_batch_and_ledger(self):
+        order = self.make_purchase_order(
+            self.item,
+            f"RCPT-PARTIAL-{uuid.uuid4().hex[:8].upper()}",
+        )
+        batch_number = "PARTIAL-RECEIPT-INTEGRATION-BATCH"
+        expiry_date = timezone.localdate() + timedelta(days=90)
+
+        def receive(quantity):
+            serializer = StockReceiptSerializer(
+                context={"request": self.request}
+            )
+            return serializer.create({
+                "purchase_order": order,
+                "location": self.destination,
+                "items": [{
+                    "item": self.item,
+                    "quantity_received": quantity,
+                    "batch_number": batch_number,
+                    "expiry_date": expiry_date,
+                    "unit_cost": "12.50",
+                }],
+            })
+
+        first_receipt = receive(4)
+
+        order.refresh_from_db()
+        batch = StockBatch.objects.get(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            batch_number=batch_number,
+        )
+
+        self.assertEqual(order.status, PurchaseOrder.Status.APPROVED)
+        self.assertEqual(batch.quantity_received, 4)
+        self.assertEqual(batch.quantity_available, 4)
+
+        second_receipt = receive(6)
+
+        order.refresh_from_db()
+        batch.refresh_from_db()
+
+        self.assertEqual(order.status, PurchaseOrder.Status.RECEIVED)
+        self.assertEqual(batch.quantity_received, 10)
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(batch.unit_cost, Decimal("12.50"))
+
+        first_reference = (
+            f"PO-{order.order_no}-Receipt-{first_receipt.id}"
+        )
+        second_reference = (
+            f"PO-{order.order_no}-Receipt-{second_receipt.id}"
+        )
+
+        ledger_entries = StockLedger.objects.filter(
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            reference__in=[first_reference, second_reference],
+        )
+
+        self.assertEqual(ledger_entries.count(), 2)
+        self.assertEqual(
+            sum(entry.quantity for entry in ledger_entries),
+            10,
+        )
+        self.assertEqual(
+            sum(
+                entry.quantity * entry.cost_price
+                for entry in ledger_entries
+            ),
+            Decimal("125.00"),
+        )
+
+    def test_receipt_transfer_inventory_and_ledger_reconcile(self):
+        order = self.make_purchase_order(
+            self.item,
+            f"RCPT-TRANSFER-{uuid.uuid4().hex[:8].upper()}",
+        )
+
+        receipt = StockReceiptSerializer(
+            context={"request": self.request}
+        ).create({
+            "purchase_order": order,
+            "location": self.source,
+            "items": [{
+                "item": self.item,
+                "quantity_received": 10,
+                "batch_number": "RECEIPT-TRANSFER-INTEGRATION",
+                "expiry_date": timezone.localdate() + timedelta(days=90),
+                "unit_cost": "12.50",
+            }],
+        })
+
+        source_batch = receipt.items.get().batch
+
+        transfer_no = (
+            f"TR-RECEIPT-{uuid.uuid4().hex[:8].upper()}"
+        )
+
+        transfer = StockTransferSerializer(
+            context={"request": self.request}
+        ).create({
+            "transfer_no": transfer_no,
+            "source_location": self.source,
+            "destination_location": self.destination,
+            "items": [{
+                "item": self.item,
+                "batch": source_batch,
+                "quantity": 4,
+            }],
+        })
+
+        order.refresh_from_db()
+        source_batch.refresh_from_db()
+
+        destination_batch = StockBatch.objects.get(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            batch_number=source_batch.batch_number,
+        )
+
+        destination_batch.refresh_from_db()
+
+        self.assertEqual(order.status, PurchaseOrder.Status.RECEIVED)
+        self.assertEqual(source_batch.quantity_received, 10)
+        self.assertEqual(source_batch.quantity_available, 6)
+        self.assertEqual(destination_batch.quantity_received, 4)
+        self.assertEqual(destination_batch.quantity_available, 4)
+        self.assertEqual(
+            source_batch.quantity_available
+            + destination_batch.quantity_available,
+            10,
+        )
+
+        self.assertEqual(source_batch.unit_cost, Decimal("12.50"))
+        self.assertEqual(destination_batch.unit_cost, Decimal("12.50"))
+        self.assertEqual(transfer.items.get().quantity, 4)
+
+        receipt_reference = (
+            f"PO-{order.order_no}-Receipt-{receipt.id}"
+        )
+        transfer_out_reference = f"Transfer-{transfer_no}-OUT"
+        transfer_in_reference = f"Transfer-{transfer_no}-IN"
+
+        ledger_entries = StockLedger.objects.filter(
+            reference__in=[
+                receipt_reference,
+                transfer_out_reference,
+                transfer_in_reference,
+            ]
+        )
+
+        self.assertEqual(ledger_entries.count(), 3)
+        self.assertEqual(
+            sum(entry.quantity for entry in ledger_entries),
+            10,
+        )
+        self.assertEqual(
+            sum(
+                entry.quantity * entry.cost_price
+                for entry in ledger_entries
+            ),
+            Decimal("125.00"),
+        )
+
+        source_net = sum(
+            entry.quantity
+            for entry in ledger_entries
+            if entry.location_id == self.source.id
+        )
+        destination_net = sum(
+            entry.quantity
+            for entry in ledger_entries
+            if entry.location_id == self.destination.id
+        )
+
+        self.assertEqual(source_net, 6)
+        self.assertEqual(destination_net, 4)
 
 class PurchaseOrderRegressionTests(TestCase):
     def setUp(self):

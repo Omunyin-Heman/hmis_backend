@@ -647,6 +647,15 @@ class StockTransferViewSet(FacilityScopedSupplyChainViewSet):
     queryset = StockTransfer.objects.all()
     serializer_class = StockTransferSerializer
 
+    def update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PUT")
+
+    def partial_update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PATCH")
+
+    def destroy(self, request, *args, **kwargs):
+        raise MethodNotAllowed("DELETE")
+
 
 class StockViewSet(viewsets.ViewSet):
     permission_classes = [IsAuthenticated, IsAdmin]

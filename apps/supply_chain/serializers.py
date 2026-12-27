@@ -728,6 +728,7 @@ class StockTransferSerializer(serializers.ModelSerializer):
             "facility",
             "transferred_by",
             "transfer_date",
+            "status",
         )
 
     def validate(self, attrs):

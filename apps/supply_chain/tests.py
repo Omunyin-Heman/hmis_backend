@@ -342,6 +342,122 @@ class StockTransferExpiryRegressionTests(TestCase):
         )
 
 
+    def test_completed_transfer_cannot_be_updated_or_deleted(self):
+        batch = self.make_batch(
+            self.item,
+            "TR-IMMUTABLE-001",
+            timezone.localdate() + timedelta(days=90),
+            quantity=10,
+        )
+
+        transfer = self.serializer().create(
+            self.transfer_data(
+                "TR-IMMUTABLE-001",
+                [{"item": self.item, "batch": batch, "quantity": 3}],
+            )
+        )
+
+        batch.refresh_from_db()
+        destination_batch = StockBatch.objects.get(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            batch_number="TR-IMMUTABLE-001",
+        )
+
+        source_quantity_before = batch.quantity_available
+        destination_quantity_before = destination_batch.quantity_available
+        ledger_count_before = StockLedger.objects.count()
+        item_count_before = StockTransferItem.objects.filter(
+            transfer=transfer
+        ).count()
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        url = f"/api/v1/supply-chain/transfers/{transfer.pk}/"
+
+        patch_response = client.patch(
+            url,
+            {"status": "cancelled"},
+            format="json",
+        )
+        put_response = client.put(
+            url,
+            {"status": "cancelled"},
+            format="json",
+        )
+        delete_response = client.delete(url)
+
+        self.assertEqual(patch_response.status_code, 405)
+        self.assertEqual(put_response.status_code, 405)
+        self.assertEqual(delete_response.status_code, 405)
+
+        transfer.refresh_from_db()
+        batch.refresh_from_db()
+        destination_batch.refresh_from_db()
+
+        self.assertEqual(transfer.status, StockTransfer.Status.COMPLETED)
+        self.assertEqual(batch.quantity_available, source_quantity_before)
+        self.assertEqual(
+            destination_batch.quantity_available,
+            destination_quantity_before,
+        )
+        self.assertEqual(
+            StockTransferItem.objects.filter(transfer=transfer).count(),
+            item_count_before,
+        )
+        self.assertEqual(StockLedger.objects.count(), ledger_count_before)
+        self.assertTrue(
+            StockTransfer.objects.filter(pk=transfer.pk).exists()
+        )
+
+    def test_destination_batch_quantity_and_cost_are_preserved_correctly(self):
+        source_batch = self.make_batch(
+            self.item,
+            "TR-COST-SOURCE-001",
+            timezone.localdate() + timedelta(days=90),
+            quantity=10,
+        )
+
+        destination_batch = StockBatch.objects.create(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            batch_number=source_batch.batch_number,
+            expiry_date=source_batch.expiry_date,
+            quantity_received=4,
+            quantity_available=4,
+            unit_cost=Decimal("20.00"),
+        )
+
+        self.serializer().create(
+            self.transfer_data(
+                "TR-COST-001",
+                [{"item": self.item, "batch": source_batch, "quantity": 2}],
+            )
+        )
+
+        source_batch.refresh_from_db()
+        destination_batch.refresh_from_db()
+
+        self.assertEqual(source_batch.quantity_available, 8)
+        self.assertEqual(destination_batch.quantity_received, 6)
+        self.assertEqual(destination_batch.quantity_available, 6)
+
+        # Existing non-zero destination cost is retained.
+        self.assertEqual(destination_batch.unit_cost, Decimal("20.00"))
+
+        # Ledger entries record the source batch's unit cost.
+        ledger_entries = StockLedger.objects.filter(
+            reference__in=[
+                "Transfer-TR-COST-001-OUT",
+                "Transfer-TR-COST-001-IN",
+            ]
+        )
+        self.assertEqual(ledger_entries.count(), 2)
+        for entry in ledger_entries:
+            self.assertEqual(entry.cost_price, Decimal("12.50"))
+
 
 class StockIssueBatchAllocationServiceTests(TestCase):
     """Regression tests for atomic stock issues and batch traceability."""
@@ -622,6 +738,7 @@ class StockIssueBatchAllocationServiceTests(TestCase):
             before_allocations,
         )
         self.assertEqual(StockLedger.objects.count(), before_ledger)
+
 
 class PurchaseRequisitionCreationTests(TestCase):
     def setUp(self):

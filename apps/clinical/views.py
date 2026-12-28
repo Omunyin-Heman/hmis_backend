@@ -76,6 +76,7 @@ from rest_framework import viewsets
 from apps.clinical.models import DischargePlan
 from apps.clinical.serializers import DischargePlanSerializer
 from apps.clinical.services import create_default_discharge_checklist
+from apps.clinical.api.ward_views import _require_grant
 
 
 
@@ -291,6 +292,7 @@ class VitalCreateView(generics.CreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
+        _require_grant(request, "clinical_vitals", "create")
 
         serializer = self.get_serializer(
             data=request.data
@@ -1095,12 +1097,16 @@ def assign_bed(request):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def get_vitals(request, encounter_id):
+    # Explicit permission required to view patient vitals.
+    _require_grant(request, "clinical_vitals", "view")
 
     vitals_queryset = Vital.objects.filter(
         encounter_id=encounter_id
     )
+
     if not request.user.is_superuser:
         facility_id = getattr(request.user, "facility_id", None)
+
         if not facility_id:
             vitals_queryset = vitals_queryset.none()
         else:
@@ -1111,12 +1117,9 @@ def get_vitals(request, encounter_id):
     vitals = vitals_queryset.last()
 
     if not vitals:
-
-        return Response(
-            {
-                "message": "No vitals recorded"
-            }
-        )
+        return Response({
+            "message": "No vitals recorded"
+        })
 
     return Response(VitalSerializer(vitals).data)
 
@@ -1126,16 +1129,19 @@ def get_vitals(request, encounter_id):
 # ======================================================
 
 class PatientVitalsChartView(APIView):
-
     permission_classes = [IsAuthenticated]
 
     def get(self, request, patient_id):
+        # Explicit permission required to view the vitals chart.
+        _require_grant(request, "clinical_vitals", "view")
 
         vitals_queryset = Vital.objects.filter(
             encounter__patient_id=patient_id
         )
+
         if not request.user.is_superuser:
             facility_id = getattr(request.user, "facility_id", None)
+
             if not facility_id:
                 vitals_queryset = vitals_queryset.none()
             else:
@@ -1145,30 +1151,27 @@ class PatientVitalsChartView(APIView):
 
         vitals = vitals_queryset.order_by("recorded_at")
 
-        return Response(
-            [
-                {
-                    "id": v.id,
-                    "date": v.recorded_at,
-                    "temperature": v.temperature,
-                    "pulse": v.pulse_rate,
-                    "respiratory_rate": v.respiratory_rate,
-                    "systolic": v.systolic_bp,
-                    "diastolic": v.diastolic_bp,
-                    "spo2": v.spo2,
-                    "weight": v.weight,
-                    "height": v.height,
-                    "bmi": v.bmi,
-                    "blood_sugar": v.blood_sugar,
-                    "pain_score": v.pain_score,
-                    "chief_complaint": v.chief_complaint,
-                    "allergies": v.allergies,
-                    "nurse_notes": v.nurse_notes,
-                }
-                for v in vitals
-            ]
-        )
-
+        return Response([
+            {
+                "id": v.id,
+                "date": v.recorded_at,
+                "temperature": v.temperature,
+                "pulse": v.pulse_rate,
+                "respiratory_rate": v.respiratory_rate,
+                "systolic": v.systolic_bp,
+                "diastolic": v.diastolic_bp,
+                "spo2": v.spo2,
+                "weight": v.weight,
+                "height": v.height,
+                "bmi": v.bmi,
+                "blood_sugar": v.blood_sugar,
+                "pain_score": v.pain_score,
+                "chief_complaint": v.chief_complaint,
+                "allergies": v.allergies,
+                "nurse_notes": v.nurse_notes,
+            }
+            for v in vitals
+        ])
 # ======================================================
 # PATIENT DASHBOARD
 # ======================================================
@@ -1524,9 +1527,7 @@ def assign_encounter_doctor(request, pk):
 # ======================================================
 # NURSING ASSESSMENT
 # ======================================================
-
 class NursingAssessmentCreateView(generics.CreateAPIView):
-
     queryset = NursingAssessment.objects.all()
     serializer_class = NursingAssessmentSerializer
     permission_classes = [IsAuthenticated]
@@ -1534,24 +1535,36 @@ class NursingAssessmentCreateView(generics.CreateAPIView):
     def perform_create(self, serializer):
         user = self.request.user
 
+        # Retain the existing role restriction.
         if not user.is_superuser and user.role not in ("nurse", "admin"):
             raise PermissionDenied(
                 "Only nurses, facility admins, and superusers may create nursing assessments."
             )
 
+        # Explicit facility-level permission.
+        _require_grant(
+            self.request,
+            "clinical_nursing",
+            "create",
+        )
+
         encounter = serializer.validated_data["encounter"]
 
+        # Retain facility isolation.
         if not user.is_superuser:
             if not user.facility_id:
                 raise PermissionDenied(
                     "Your account is not assigned to a facility."
                 )
+
             if encounter.facility_id != user.facility_id:
                 raise PermissionDenied(
                     "You may only assess patients at your facility."
                 )
 
-        assessment = serializer.save(assessed_by=user)
+        assessment = serializer.save(
+            assessed_by=user,
+        )
 
         send_dashboard_event(
             "nursing_assessment",
@@ -1561,25 +1574,30 @@ class NursingAssessmentCreateView(generics.CreateAPIView):
         )
 
 
-
 class NursingAssessmentEncounterView(APIView):
     permission_classes = [IsAuthenticated]
 
     def _get_assessment_context(self, request, encounter_id):
         user = request.user
 
+        # Retain the existing role restriction.
         if not user.is_superuser and user.role not in ("nurse", "admin"):
             raise PermissionDenied(
                 "Only nurses, facility admins, and superusers may access nursing assessments."
             )
 
-        encounter = get_object_or_404(Encounter, pk=encounter_id)
+        encounter = get_object_or_404(
+            Encounter,
+            pk=encounter_id,
+        )
 
+        # Retain facility isolation.
         if not user.is_superuser:
             if not user.facility_id:
                 raise PermissionDenied(
                     "Your account is not assigned to a facility."
                 )
+
             if encounter.facility_id != user.facility_id:
                 raise PermissionDenied(
                     "You may only access patients at your facility."
@@ -1592,8 +1610,16 @@ class NursingAssessmentEncounterView(APIView):
         return encounter, assessment
 
     def get(self, request, encounter_id):
+        # Viewing requires the view grant.
+        _require_grant(
+            request,
+            "clinical_nursing",
+            "view",
+        )
+
         encounter, assessment = self._get_assessment_context(
-            request, encounter_id
+            request,
+            encounter_id,
         )
 
         return Response({
@@ -1604,17 +1630,29 @@ class NursingAssessmentEncounterView(APIView):
         })
 
     def patch(self, request, encounter_id):
+        # Updating requires the update grant.
+        _require_grant(
+            request,
+            "clinical_nursing",
+            "update",
+        )
+
         encounter, assessment = self._get_assessment_context(
-            request, encounter_id
+            request,
+            encounter_id,
         )
 
         if assessment is None:
             return Response(
-                {"detail": "No nursing assessment exists for this encounter."},
+                {
+                    "detail": "No nursing assessment exists for this encounter."
+                },
                 status=status.HTTP_404_NOT_FOUND,
             )
 
         data = request.data.copy()
+
+        # The client cannot change the assessment's encounter.
         data.pop("encounter", None)
 
         serializer = NursingAssessmentSerializer(
@@ -1622,17 +1660,22 @@ class NursingAssessmentEncounterView(APIView):
             data=data,
             partial=True,
         )
+
         serializer.is_valid(raise_exception=True)
 
-        # Keep the original encounter, assessor, and assessed_at timestamp.
+        # Preserve the original encounter, assessor and assessed_at.
         updated = serializer.save()
 
         send_dashboard_event(
             "nursing_assessment",
-            {"encounter": encounter.id},
+            {
+                "encounter": encounter.id,
+            },
         )
 
-        return Response(NursingAssessmentSerializer(updated).data)
+        return Response(
+            NursingAssessmentSerializer(updated).data
+        )
 
 
 # ======================================================

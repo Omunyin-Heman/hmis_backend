@@ -1,4 +1,4 @@
-from rest_framework import serializers
+﻿from rest_framework import serializers
 
 from apps.laboratory.models import LabOrder
 from apps.laboratory.serializers import LabOrderSerializer
@@ -46,7 +46,7 @@ from .models import (
     MDTParticipant,
 )
 
-# ðŸ”¥ ENCOUNTER SERIALIZER
+# Ã°Å¸â€Â¥ ENCOUNTER SERIALIZER
 class EncounterSerializer(serializers.ModelSerializer):
     lab_orders = serializers.SerializerMethodField()
     patient_details = serializers.SerializerMethodField()
@@ -86,14 +86,14 @@ class EncounterSerializer(serializers.ModelSerializer):
         return LabOrderSerializer(orders, many=True).data
 
 
-# ðŸ«€ VITAL SIGNS
+# Ã°Å¸Â«â‚¬ VITAL SIGNS
 class VitalSerializer(serializers.ModelSerializer):
     recorded_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Vital
         fields = "__all__"
-        read_only_fields = ["bmi", "recorded_at"]
+        read_only_fields = ["bmi", "recorded_at", "recorded_by"]
 
     def get_recorded_by_name(self, obj):
         if not obj.recorded_by:
@@ -103,7 +103,7 @@ class VitalSerializer(serializers.ModelSerializer):
         return full_name or obj.recorded_by.email
 
 
-# ðŸ§  DIAGNOSIS
+# Ã°Å¸Â§Â  DIAGNOSIS
 class DiagnosisSerializer(serializers.ModelSerializer):
 
     class Meta:
@@ -174,7 +174,7 @@ class DiagnosisSerializer(serializers.ModelSerializer):
         return attrs
 
 
-# ðŸ’Š TREATMENT
+# Ã°Å¸â€™Å  TREATMENT
 class TreatmentSerializer(serializers.ModelSerializer):
 
     class Meta:
@@ -631,44 +631,109 @@ class MedicationAdministrationSerializer(serializers.ModelSerializer):
         return None
 
 class NursingTaskSerializer(serializers.ModelSerializer):
-
     assigned_to_name = serializers.SerializerMethodField()
-
     completed_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = NursingTask
         fields = "__all__"
+        read_only_fields = (
+            "status",
+            "completed_by",
+            "completed_at",
+            "created_at",
+        )
+
+    def validate(self, attrs):
+        admission = attrs.get(
+            "admission",
+            getattr(self.instance, "admission", None),
+        )
+        assigned_to = attrs.get(
+            "assigned_to",
+            getattr(self.instance, "assigned_to", None),
+        )
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+
+        if admission is None or admission.encounter.facility_id is None:
+            raise serializers.ValidationError({
+                "admission": "The admission must belong to a facility."
+            })
+
+        facility_id = admission.encounter.facility_id
+
+        if user and not user.is_superuser:
+            if not user.facility_id or user.facility_id != facility_id:
+                raise serializers.ValidationError({
+                    "admission": "The admission belongs to another facility."
+                })
+
+        if assigned_to and assigned_to.facility_id != facility_id:
+            raise serializers.ValidationError({
+                "assigned_to": "The assigned nurse must belong to the admission facility."
+            })
+
+        return attrs
 
     def get_assigned_to_name(self, obj):
-        if obj.assigned_to:
-            return str(obj.assigned_to)
-        return None
+        return str(obj.assigned_to) if obj.assigned_to else None
 
     def get_completed_by_name(self, obj):
-        if obj.completed_by:
-            return str(obj.completed_by)
-        return None
+        return str(obj.completed_by) if obj.completed_by else None
+
 
 class ShiftHandoverSerializer(serializers.ModelSerializer):
-
     outgoing_name = serializers.SerializerMethodField()
-
     incoming_name = serializers.SerializerMethodField()
 
     class Meta:
         model = ShiftHandover
         fields = "__all__"
+        read_only_fields = (
+            "outgoing_nurse",
+            "pending_tasks",
+            "created_at",
+        )
+
+    def validate(self, attrs):
+        admission = attrs.get(
+            "admission",
+            getattr(self.instance, "admission", None),
+        )
+        incoming_nurse = attrs.get(
+            "incoming_nurse",
+            getattr(self.instance, "incoming_nurse", None),
+        )
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+
+        if admission is None or admission.encounter.facility_id is None:
+            raise serializers.ValidationError({
+                "admission": "The admission must belong to a facility."
+            })
+
+        facility_id = admission.encounter.facility_id
+
+        if user and not user.is_superuser:
+            if not user.facility_id or user.facility_id != facility_id:
+                raise serializers.ValidationError({
+                    "admission": "The admission belongs to another facility."
+                })
+
+        if incoming_nurse and incoming_nurse.facility_id != facility_id:
+            raise serializers.ValidationError({
+                "incoming_nurse": "The incoming nurse must belong to the admission facility."
+            })
+
+        return attrs
 
     def get_outgoing_name(self, obj):
-        if obj.outgoing_nurse:
-            return str(obj.outgoing_nurse)
-        return None
+        return str(obj.outgoing_nurse) if obj.outgoing_nurse else None
 
     def get_incoming_name(self, obj):
-        if obj.incoming_nurse:
-            return str(obj.incoming_nurse)
-        return None
+        return str(obj.incoming_nurse) if obj.incoming_nurse else None
+
 
 class WardRoundSerializer(serializers.ModelSerializer):
 

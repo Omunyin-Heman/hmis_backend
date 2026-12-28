@@ -1098,6 +1098,21 @@ class EncounterFacilityScopeTests(TestCase):
             facility=self.facility_b,
         )
 
+        from apps.core.models import UserAccessGrant
+
+        for user, facility in (
+            (self.user_a, self.facility_a),
+            (self.user_b, self.facility_b),
+        ):
+            for action in ("view", "create"):
+                UserAccessGrant.objects.get_or_create(
+                    facility=facility,
+                    user=user,
+                    module="clinical_vitals",
+                    action=action,
+                    defaults={"granted_by": user},
+                )
+
         self.patient = Patient.objects.create(
             first_name="Encounter",
             last_name="Facility Test",
@@ -1799,6 +1814,17 @@ class OPDCompletionGuardrailTests(TestCase):
             facility=self.facility_a,
             is_active=False,
         )
+
+        from apps.core.models import UserAccessGrant
+
+        for action in ("create", "view", "update"):
+            UserAccessGrant.objects.get_or_create(
+                facility=self.facility_a,
+                user=self.nurse,
+                module="clinical_nursing",
+                action=action,
+                defaults={"granted_by": self.nurse},
+            )
 
         self.patient = Patient.objects.create(
             first_name="OPD",
@@ -4313,3 +4339,399 @@ class DischargeWorkflowFacilityScopeTests(TestCase):
         self.assertEqual(response.status_code, 400, response.data)
         self.checklist_b.refresh_from_db()
         self.assertEqual(self.checklist_b.plan_id, self.plan_b.id)
+
+class NursingWorkflowFacilityScopeTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from apps.core.models import Facility, UserAccessGrant
+        from apps.clinical.models import (
+            Admission, Encounter, NursingTask, ShiftHandover,
+        )
+        from rest_framework.test import APIRequestFactory
+
+        self.User = get_user_model()
+        self.factory = APIRequestFactory()
+        self.NursingTask = NursingTask
+        self.ShiftHandover = ShiftHandover
+
+        self.facility_a = Facility.objects.create(
+            name="Nursing Test Facility A",
+            facility_code="NURS-A",
+            type="CLINIC",
+        )
+        self.facility_b = Facility.objects.create(
+            name="Nursing Test Facility B",
+            facility_code="NURS-B",
+            type="CLINIC",
+        )
+
+        self.user_a = self.User.objects.create_user(
+            email="nursing-user-a@example.com",
+            password="TestPassword123!",
+            role="doctor",
+            facility=self.facility_a,
+        )
+        self.user_b = self.User.objects.create_user(
+            email="nursing-user-b@example.com",
+            password="TestPassword123!",
+            role="doctor",
+            facility=self.facility_b,
+        )
+        self.nurse_a = self.User.objects.create_user(
+            email="nursing-staff-a@example.com",
+            password="TestPassword123!",
+            role="doctor",
+            facility=self.facility_a,
+        )
+        self.nurse_b = self.User.objects.create_user(
+            email="nursing-staff-b@example.com",
+            password="TestPassword123!",
+            role="doctor",
+            facility=self.facility_b,
+        )
+        self.user_view_only = self.User.objects.create_user(
+            email="nursing-view-only@example.com",
+            password="TestPassword123!",
+            role="doctor",
+            facility=self.facility_a,
+        )
+
+        for action in ("view", "create", "update"):
+            UserAccessGrant.objects.create(
+                facility=self.facility_a,
+                user=self.user_a,
+                module="clinical_nursing",
+                action=action,
+                granted_by=self.user_a,
+            )
+
+        UserAccessGrant.objects.create(
+            facility=self.facility_b,
+            user=self.user_b,
+            module="clinical_nursing",
+            action="view",
+            granted_by=self.user_b,
+        )
+
+        UserAccessGrant.objects.create(
+            facility=self.facility_a,
+            user=self.user_view_only,
+            module="clinical_nursing",
+            action="view",
+            granted_by=self.user_a,
+        )
+
+        self.patient = Patient.objects.create(
+            first_name="Nursing",
+            last_name="Workflow Patient",
+            date_of_birth=date(1990, 1, 1),
+            gender="M",
+            national_id="NURS-WORKFLOW-PATIENT-001",
+        )
+
+        self.encounter_a = Encounter.objects.create(
+            patient=self.patient,
+            visit_number="NURS-ENC-A-001",
+            encounter_type="IPD",
+            facility=self.facility_a,
+        )
+        self.encounter_b = Encounter.objects.create(
+            patient=self.patient,
+            visit_number="NURS-ENC-B-001",
+            encounter_type="IPD",
+            facility=self.facility_b,
+        )
+
+        self.admission_a = Admission.objects.create(
+            encounter=self.encounter_a,
+            status="APPROVED",
+            is_active=True,
+        )
+        self.admission_b = Admission.objects.create(
+            encounter=self.encounter_b,
+            status="APPROVED",
+            is_active=True,
+        )
+
+        self.task_a = NursingTask.objects.create(
+            admission=self.admission_a,
+            title="Monitor patient observations",
+            priority="HIGH",
+        )
+        self.task_b = NursingTask.objects.create(
+            admission=self.admission_b,
+            title="Review patient comfort",
+            priority="NORMAL",
+        )
+
+        self.handover_a = ShiftHandover.objects.create(
+            admission=self.admission_a,
+            shift="DAY",
+            outgoing_nurse=self.nurse_a,
+            incoming_nurse=self.nurse_a,
+            summary="Facility A handover.",
+        )
+        self.handover_b = ShiftHandover.objects.create(
+            admission=self.admission_b,
+            shift="NIGHT",
+            outgoing_nurse=self.nurse_b,
+            incoming_nurse=self.nurse_b,
+            summary="Facility B handover.",
+        )
+
+    def _request(self, method, path, user, data=None):
+        from rest_framework.test import force_authenticate
+
+        request = getattr(self.factory, method)(
+            path,
+            data=data or {},
+            format="json",
+        )
+        force_authenticate(request, user=user)
+        request.user = user
+        return request
+
+    def test_nursing_task_list_is_facility_scoped(self):
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request("get", "/nursing-tasks/", self.user_a)
+        response = NursingTaskViewSet.as_view({"get": "list"})(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {item["id"] for item in response.data},
+            {self.task_a.id},
+        )
+
+    def test_pending_tasks_are_facility_scoped(self):
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request(
+            "get", "/nursing-tasks/pending/", self.user_a
+        )
+        response = NursingTaskViewSet.as_view({"get": "pending"})(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {item["id"] for item in response.data},
+            {self.task_a.id},
+        )
+
+    def test_nursing_task_list_requires_view_grant(self):
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request(
+            "get", "/nursing-tasks/", self.nurse_a
+        )
+        response = NursingTaskViewSet.as_view({"get": "list"})(request)
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_task_start_and_complete_follow_valid_transitions(self):
+        from unittest.mock import patch
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        start_request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/start/",
+            self.user_a,
+        )
+
+        with patch("apps.clinical.api.nursing_views.emit_event"):
+            start_response = NursingTaskViewSet.as_view(
+                {"post": "start"}
+            )(start_request, pk=self.task_a.id)
+
+        self.assertEqual(start_response.status_code, 200)
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "IN_PROGRESS")
+        self.assertEqual(self.task_a.assigned_to_id, self.user_a.id)
+
+        complete_request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/complete/",
+            self.user_a,
+        )
+
+        with patch("apps.clinical.api.nursing_views.emit_event"):
+            complete_response = NursingTaskViewSet.as_view(
+                {"post": "complete"}
+            )(complete_request, pk=self.task_a.id)
+
+        self.assertEqual(complete_response.status_code, 200)
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "DONE")
+        self.assertEqual(self.task_a.completed_by_id, self.user_a.id)
+        self.assertIsNotNone(self.task_a.completed_at)
+
+    def test_task_cannot_be_started_twice(self):
+        from unittest.mock import patch
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        self.task_a.status = "IN_PROGRESS"
+        self.task_a.assigned_to = self.user_a
+        self.task_a.save()
+
+        request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/start/",
+            self.user_a,
+        )
+
+        with patch("apps.clinical.api.nursing_views.emit_event"):
+            response = NursingTaskViewSet.as_view(
+                {"post": "start"}
+            )(request, pk=self.task_a.id)
+
+        self.assertEqual(response.status_code, 400)
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "IN_PROGRESS")
+
+    def test_task_actions_require_update_grant(self):
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/start/",
+            self.user_view_only,
+        )
+        response = NursingTaskViewSet.as_view(
+            {"post": "start"}
+        )(request, pk=self.task_a.id)
+
+        self.assertEqual(response.status_code, 403)
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "PENDING")
+
+    def test_other_facility_task_is_not_retrievable(self):
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request(
+            "get",
+            f"/nursing-tasks/{self.task_b.id}/",
+            self.user_a,
+        )
+        response = NursingTaskViewSet.as_view(
+            {"get": "retrieve"}
+        )(request, pk=self.task_b.id)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_handovers_are_facility_scoped(self):
+        from apps.clinical.api.handover_views import ShiftHandoverViewSet
+
+        request = self._request("get", "/handovers/", self.user_a)
+        response = ShiftHandoverViewSet.as_view(
+            {"get": "list"}
+        )(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {item["id"] for item in response.data},
+            {self.handover_a.id},
+        )
+
+    def test_handover_pending_tasks_are_facility_scoped(self):
+        from apps.clinical.api.handover_views import ShiftHandoverViewSet
+
+        request = self._request(
+            "get",
+            f"/handovers/{self.handover_a.id}/pending_tasks/",
+            self.user_a,
+        )
+        response = ShiftHandoverViewSet.as_view(
+            {"get": "pending_tasks"}
+        )(request, pk=self.handover_a.id)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            {item["id"] for item in response.data},
+            {self.task_a.id},
+        )
+
+    def test_other_facility_handover_is_not_retrievable(self):
+        from apps.clinical.api.handover_views import ShiftHandoverViewSet
+
+        request = self._request(
+            "get",
+            f"/handovers/{self.handover_b.id}/",
+            self.user_a,
+        )
+        response = ShiftHandoverViewSet.as_view(
+            {"get": "retrieve"}
+        )(request, pk=self.handover_b.id)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_nursing_task_serializer_rejects_other_facility_admission(self):
+        from apps.clinical.serializers import NursingTaskSerializer
+
+        request = self._request(
+            "post", "/nursing-tasks/", self.user_a
+        )
+        serializer = NursingTaskSerializer(
+            data={
+                "admission": self.admission_b.id,
+                "title": "Cross-facility task",
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("admission", serializer.errors)
+
+    def test_nursing_task_serializer_rejects_other_facility_assignee(self):
+        from apps.clinical.serializers import NursingTaskSerializer
+
+        request = self._request(
+            "post", "/nursing-tasks/", self.user_a
+        )
+        serializer = NursingTaskSerializer(
+            data={
+                "admission": self.admission_a.id,
+                "title": "Invalid nurse assignment",
+                "assigned_to": self.nurse_b.id,
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("assigned_to", serializer.errors)
+
+    def test_handover_serializer_rejects_other_facility_admission(self):
+        from apps.clinical.serializers import ShiftHandoverSerializer
+
+        request = self._request(
+            "post", "/handovers/", self.user_a
+        )
+        serializer = ShiftHandoverSerializer(
+            data={
+                "admission": self.admission_b.id,
+                "shift": "DAY",
+                "incoming_nurse": self.nurse_a.id,
+                "summary": "Invalid cross-facility handover.",
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("admission", serializer.errors)
+
+    def test_handover_serializer_rejects_other_facility_incoming_nurse(self):
+        from apps.clinical.serializers import ShiftHandoverSerializer
+
+        request = self._request(
+            "post", "/handovers/", self.user_a
+        )
+        serializer = ShiftHandoverSerializer(
+            data={
+                "admission": self.admission_a.id,
+                "shift": "DAY",
+                "incoming_nurse": self.nurse_b.id,
+                "summary": "Invalid incoming nurse.",
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("incoming_nurse", serializer.errors)

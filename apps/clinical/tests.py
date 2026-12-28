@@ -2530,6 +2530,196 @@ class ICD11DiagnosisSerializerValidationTests(SimpleTestCase):
 
         self.assertEqual(caught.exception.status_code, 503)
 
+
+    def test_who_token_rejects_malformed_responses(self):
+        from unittest.mock import Mock
+        from apps.clinical.services.who_icd11 import (
+            WHOICD11Error,
+            _get_access_token,
+        )
+
+        invalid_payloads = [
+            [],
+            None,
+            {},
+            {"access_token": ""},
+            {"access_token": 123},
+            {"access_token": "test-token", "expires_in": True},
+            {"access_token": "test-token", "expires_in": "3600"},
+            {"access_token": "test-token", "expires_in": 0},
+            {"access_token": "test-token", "expires_in": float("nan")},
+            {"access_token": "test-token", "expires_in": float("inf")},
+        ]
+
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                response = Mock()
+                response.json.return_value = payload
+
+                with (
+                    patch(
+                        "apps.clinical.services.who_icd11.settings.WHO_ICD_CLIENT_ID",
+                        "test-client",
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11.settings.WHO_ICD_CLIENT_SECRET",
+                        "test-secret",
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11.cache.get",
+                        return_value=None,
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11.requests.post",
+                        return_value=response,
+                    ),
+                ):
+                    with self.assertRaises(WHOICD11Error):
+                        _get_access_token()
+
+    def test_who_entity_rejects_malformed_payloads(self):
+        from unittest.mock import Mock
+        from apps.clinical.services.who_icd11 import (
+            WHOICD11Error,
+            get_who_icd11_entity,
+        )
+
+        invalid_payloads = [
+            [],
+            None,
+            {"code": 123, "title": self.TITLE, "@id": self.URI},
+            {"code": self.CODE, "title": 123, "@id": self.URI},
+            {"code": self.CODE, "title": {"@value": 123}, "@id": self.URI},
+            {"code": self.CODE, "title": self.TITLE, "@id": 123},
+            {"code": "", "title": self.TITLE, "@id": self.URI},
+        ]
+
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                response = Mock()
+                response.json.return_value = payload
+
+                with (
+                    patch(
+                        "apps.clinical.services.who_icd11.cache.get",
+                        return_value=None,
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11._get_access_token",
+                        return_value="test-token",
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11.requests.get",
+                        return_value=response,
+                    ),
+                ):
+                    with self.assertRaises(WHOICD11Error):
+                        get_who_icd11_entity(self.URI)
+
+    def test_who_entity_rejects_invalid_port_before_request(self):
+        from apps.clinical.services.who_icd11 import (
+            WHOICD11Error,
+            get_who_icd11_entity,
+        )
+
+        invalid_uri = (
+            "https://id.who.int:9999/icd/release/11/"
+            "2026-01/mms/1405405864"
+        )
+
+        with patch(
+            "apps.clinical.services.who_icd11.requests.get"
+        ) as request:
+            with self.assertRaises(WHOICD11Error):
+                get_who_icd11_entity(invalid_uri)
+
+        request.assert_not_called()
+
+    def test_who_search_rejects_malformed_response_shapes(self):
+        from unittest.mock import Mock
+        from apps.clinical.services.who_icd11 import (
+            WHOICD11Error,
+            search_who_icd11,
+        )
+
+        invalid_payloads = [
+            [],
+            None,
+            {"destinationEntities": {}},
+            {"destinationEntities": "not-a-list"},
+        ]
+
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                response = Mock()
+                response.json.return_value = payload
+
+                with (
+                    patch(
+                        "apps.clinical.services.who_icd11.cache.get",
+                        return_value=None,
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11._get_access_token",
+                        return_value="test-token",
+                    ),
+                    patch(
+                        "apps.clinical.services.who_icd11.requests.get",
+                        return_value=response,
+                    ),
+                ):
+                    with self.assertRaises(WHOICD11Error):
+                        search_who_icd11("headache")
+
+    def test_who_search_skips_malformed_individual_entities(self):
+        from unittest.mock import Mock
+        from apps.clinical.services.who_icd11 import search_who_icd11
+
+        response = Mock()
+        response.json.return_value = {
+            "destinationEntities": [
+                None,
+                "invalid",
+                {"theCode": "A1", "title": "Valid title", "id": 123},
+                {"theCode": "A2", "title": "Valid title", "id": ""},
+                {"theCode": 123, "title": "Numeric code", "id": self.URI},
+                {"theCode": "A3", "title": 456, "id": self.URI},
+                {"theCode": None, "title": "Missing code", "id": self.URI},
+                {"theCode": "A4", "title": None, "id": self.URI},
+                {
+                    "theCode": "MB4D",
+                    "title": "Headache",
+                    "id": self.URI,
+                    "isLeaf": True,
+                },
+            ]
+        }
+
+        with (
+            patch(
+                "apps.clinical.services.who_icd11.cache.get",
+                return_value=None,
+            ),
+            patch(
+                "apps.clinical.services.who_icd11._get_access_token",
+                return_value="test-token",
+            ),
+            patch(
+                "apps.clinical.services.who_icd11.requests.get",
+                return_value=response,
+            ),
+            patch("apps.clinical.services.who_icd11.cache.set") as cache_set,
+        ):
+            results = search_who_icd11("  HEADACHE  ")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["code"], "MB4D")
+        self.assertEqual(results[0]["title"], "Headache")
+        self.assertEqual(results[0]["uri"], self.URI)
+        self.assertTrue(results[0]["is_leaf"])
+        self.assertEqual(response.json.call_count, 1)
+        cache_set.assert_called_once()
+
 class WardRoomBedFacilityScopeTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model

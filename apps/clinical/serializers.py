@@ -1,5 +1,7 @@
 ﻿from rest_framework import serializers
 
+from apps.clinical.services.nursing import is_eligible_nurse
+
 from apps.laboratory.models import LabOrder
 from apps.laboratory.serializers import LabOrderSerializer
 
@@ -674,6 +676,14 @@ class NursingTaskSerializer(serializers.ModelSerializer):
                 "assigned_to": "The assigned nurse must belong to the admission facility."
             })
 
+        if assigned_to and not is_eligible_nurse(assigned_to, facility_id):
+            raise serializers.ValidationError({
+                "assigned_to": (
+                    "The assigned user must be an active nurse registered "
+                    "at the admission facility."
+                )
+            })
+
         return attrs
 
     def get_assigned_to_name(self, obj):
@@ -724,6 +734,14 @@ class ShiftHandoverSerializer(serializers.ModelSerializer):
         if incoming_nurse and incoming_nurse.facility_id != facility_id:
             raise serializers.ValidationError({
                 "incoming_nurse": "The incoming nurse must belong to the admission facility."
+            })
+
+        if incoming_nurse and not is_eligible_nurse(incoming_nurse, facility_id):
+            raise serializers.ValidationError({
+                "incoming_nurse": (
+                    "The incoming user must be an active nurse registered "
+                    "at the admission facility."
+                )
             })
 
         return attrs

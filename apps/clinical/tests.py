@@ -4534,6 +4534,7 @@ class NursingWorkflowFacilityScopeTests(TestCase):
     def setUp(self):
         from django.contrib.auth import get_user_model
         from apps.core.models import Facility, UserAccessGrant
+        from apps.hr.models import Staff
         from apps.clinical.models import (
             Admission, Encounter, NursingTask, ShiftHandover,
         )
@@ -4579,6 +4580,22 @@ class NursingWorkflowFacilityScopeTests(TestCase):
             role="doctor",
             facility=self.facility_b,
         )
+
+        Staff.objects.create(
+            user=self.nurse_a,
+            facility=self.facility_a,
+            staff_id="NURS-STAFF-A",
+            role="NURSE",
+            is_active=True,
+        )
+        Staff.objects.create(
+            user=self.nurse_b,
+            facility=self.facility_b,
+            staff_id="NURS-STAFF-B",
+            role="NURSE",
+            is_active=True,
+        )
+
         self.user_view_only = self.User.objects.create_user(
             email="nursing-view-only@example.com",
             password="TestPassword123!",
@@ -4594,6 +4611,14 @@ class NursingWorkflowFacilityScopeTests(TestCase):
                 action=action,
                 granted_by=self.user_a,
             )
+
+        UserAccessGrant.objects.create(
+            facility=self.facility_a,
+            user=self.nurse_a,
+            module="clinical_nursing",
+            action="update",
+            granted_by=self.user_a,
+        )
 
         UserAccessGrant.objects.create(
             facility=self.facility_b,
@@ -4669,6 +4694,76 @@ class NursingWorkflowFacilityScopeTests(TestCase):
             summary="Facility B handover.",
         )
 
+    def test_nursing_eligibility_requires_active_hr_nurse(self):
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        self.assertTrue(
+            is_eligible_nurse(self.nurse_a, self.facility_a.id)
+        )
+        self.assertFalse(
+            is_eligible_nurse(self.user_a, self.facility_a.id)
+        )
+        self.assertFalse(
+            is_eligible_nurse(self.nurse_a, self.facility_b.id)
+        )
+
+    def test_nursing_eligibility_rejects_inactive_staff(self):
+        from apps.hr.models import Staff
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        Staff.objects.filter(user=self.nurse_a).update(is_active=False)
+
+        self.assertFalse(
+            is_eligible_nurse(self.nurse_a, self.facility_a.id)
+        )
+
+    def test_nursing_eligibility_rejects_non_nursing_staff_role(self):
+        from apps.hr.models import Staff
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        Staff.objects.filter(user=self.nurse_a).update(role="DOCTOR")
+
+        self.assertFalse(
+            is_eligible_nurse(self.nurse_a, self.facility_a.id)
+        )
+
+    def test_nursing_eligibility_rejects_inactive_user(self):
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        self.nurse_a.is_active = False
+        self.nurse_a.save(update_fields=["is_active"])
+
+        self.assertFalse(
+            is_eligible_nurse(self.nurse_a, self.facility_a.id)
+        )
+
+    def test_nursing_eligibility_rejects_mismatched_user_staff_facility(self):
+        from apps.hr.models import Staff
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        Staff.objects.create(
+            user=self.user_b,
+            facility=self.facility_a,
+            staff_id="NURS-MISMATCH",
+            role="NURSE",
+            is_active=True,
+        )
+
+        self.assertFalse(
+            is_eligible_nurse(self.user_b, self.facility_a.id)
+        )
+
+    def test_nursing_eligibility_rejects_missing_facility(self):
+        from apps.clinical.services.nursing import is_eligible_nurse
+
+        self.assertFalse(is_eligible_nurse(self.nurse_a, None))
+
+    def test_require_eligible_nurse_raises_for_unregistered_user(self):
+        from apps.clinical.services.nursing import require_eligible_nurse
+
+        with self.assertRaises(ValueError):
+            require_eligible_nurse(self.user_a, self.facility_a.id)
+
     def _request(self, method, path, user, data=None):
         from rest_framework.test import force_authenticate
 
@@ -4724,7 +4819,7 @@ class NursingWorkflowFacilityScopeTests(TestCase):
         start_request = self._request(
             "post",
             f"/nursing-tasks/{self.task_a.id}/start/",
-            self.user_a,
+            self.nurse_a,
         )
 
         with patch("apps.clinical.api.nursing_views.emit_event"):
@@ -4735,12 +4830,12 @@ class NursingWorkflowFacilityScopeTests(TestCase):
         self.assertEqual(start_response.status_code, 200)
         self.task_a.refresh_from_db()
         self.assertEqual(self.task_a.status, "IN_PROGRESS")
-        self.assertEqual(self.task_a.assigned_to_id, self.user_a.id)
+        self.assertEqual(self.task_a.assigned_to_id, self.nurse_a.id)
 
         complete_request = self._request(
             "post",
             f"/nursing-tasks/{self.task_a.id}/complete/",
-            self.user_a,
+            self.nurse_a,
         )
 
         with patch("apps.clinical.api.nursing_views.emit_event"):
@@ -4751,7 +4846,7 @@ class NursingWorkflowFacilityScopeTests(TestCase):
         self.assertEqual(complete_response.status_code, 200)
         self.task_a.refresh_from_db()
         self.assertEqual(self.task_a.status, "DONE")
-        self.assertEqual(self.task_a.completed_by_id, self.user_a.id)
+        self.assertEqual(self.task_a.completed_by_id, self.nurse_a.id)
         self.assertIsNotNone(self.task_a.completed_at)
 
     def test_task_cannot_be_started_twice(self):
@@ -4759,13 +4854,13 @@ class NursingWorkflowFacilityScopeTests(TestCase):
         from apps.clinical.api.nursing_views import NursingTaskViewSet
 
         self.task_a.status = "IN_PROGRESS"
-        self.task_a.assigned_to = self.user_a
+        self.task_a.assigned_to = self.nurse_a
         self.task_a.save()
 
         request = self._request(
             "post",
             f"/nursing-tasks/{self.task_a.id}/start/",
-            self.user_a,
+            self.nurse_a,
         )
 
         with patch("apps.clinical.api.nursing_views.emit_event"):
@@ -4925,3 +5020,110 @@ class NursingWorkflowFacilityScopeTests(TestCase):
 
         self.assertFalse(serializer.is_valid())
         self.assertIn("incoming_nurse", serializer.errors)
+
+    def test_task_serializer_rejects_same_facility_unregistered_nurse(self):
+        from apps.clinical.serializers import NursingTaskSerializer
+
+        request = self._request(
+            "post", "/nursing-tasks/", self.user_a
+        )
+        serializer = NursingTaskSerializer(
+            data={
+                "admission": self.admission_a.id,
+                "title": "Invalid unregistered nurse assignment",
+                "assigned_to": self.user_a.id,
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("assigned_to", serializer.errors)
+
+    def test_handover_serializer_rejects_same_facility_unregistered_nurse(self):
+        from apps.clinical.serializers import ShiftHandoverSerializer
+
+        request = self._request(
+            "post", "/handovers/", self.user_a
+        )
+        serializer = ShiftHandoverSerializer(
+            data={
+                "admission": self.admission_a.id,
+                "shift": "DAY",
+                "incoming_nurse": self.user_a.id,
+                "summary": "Invalid unregistered incoming nurse.",
+            },
+            context={"request": request},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("incoming_nurse", serializer.errors)
+
+    def test_unregistered_user_cannot_start_nursing_task(self):
+        from unittest.mock import patch
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/start/",
+            self.user_a,
+        )
+
+        with patch("apps.clinical.api.nursing_views.emit_event"):
+            response = NursingTaskViewSet.as_view(
+                {"post": "start"}
+            )(request, pk=self.task_a.id)
+
+        self.assertEqual(response.status_code, 400)
+
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "PENDING")
+        self.assertIsNone(self.task_a.assigned_to_id)
+
+    def test_unregistered_user_cannot_complete_nursing_task(self):
+        from unittest.mock import patch
+        from apps.clinical.api.nursing_views import NursingTaskViewSet
+
+        self.task_a.status = "IN_PROGRESS"
+        self.task_a.assigned_to = self.nurse_a
+        self.task_a.save(update_fields=["status", "assigned_to"])
+
+        request = self._request(
+            "post",
+            f"/nursing-tasks/{self.task_a.id}/complete/",
+            self.user_a,
+        )
+
+        with patch("apps.clinical.api.nursing_views.emit_event"):
+            response = NursingTaskViewSet.as_view(
+                {"post": "complete"}
+            )(request, pk=self.task_a.id)
+
+        self.assertEqual(response.status_code, 400)
+
+        self.task_a.refresh_from_db()
+        self.assertEqual(self.task_a.status, "IN_PROGRESS")
+        self.assertIsNone(self.task_a.completed_by_id)
+        self.assertIsNone(self.task_a.completed_at)
+
+    def test_unregistered_user_cannot_create_shift_handover(self):
+        from apps.clinical.api.handover_views import ShiftHandoverViewSet
+        from apps.clinical.models import ShiftHandover
+
+        before_count = ShiftHandover.objects.count()
+
+        request = self._request(
+            "post", "/handovers/", self.user_a
+        )
+        request.data = {
+            "admission": self.admission_a.id,
+            "shift": "DAY",
+            "incoming_nurse": self.nurse_a.id,
+            "summary": "Test handover from an unregistered outgoing user.",
+        }
+
+        response = ShiftHandoverViewSet.as_view(
+            {"post": "create"}
+        )(request)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(ShiftHandover.objects.count(), before_count)

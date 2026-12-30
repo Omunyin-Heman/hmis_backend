@@ -1,21 +1,10 @@
-﻿from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from rest_framework import serializers
+﻿from rest_framework import serializers
 from .models import Facility, AuditLog, UserAccessGrant
 from .access_catalogue import is_valid_access_permission
 
 from django.contrib.auth import get_user_model
 
 User = get_user_model()
-
-class CustomTokenSerializer(TokenObtainPairSerializer):
-    @classmethod
-    def get_token(cls, user):
-        token = super().get_token(user)
-
-        token["role"] = user.role
-        token["name"] = user.username
-
-        return token
 
 class FacilitySerializer(serializers.ModelSerializer):
     class Meta:

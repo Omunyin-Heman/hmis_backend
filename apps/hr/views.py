@@ -31,7 +31,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework import status
 from django.contrib.auth import get_user_model
-from apps.core.models import AuditLog, UserAccessGrant
+from apps.core.models import AuditLog, UserAccessGrant, UserSession
 from apps.core.permissions import IsAdmin, IsAdminOrFinance
 
 
@@ -47,6 +47,8 @@ class HasStaffAccessGrant(BasePermission):
         "partial_update": "update",
         "destroy": "delete",
         "onboard": "onboard",
+        "activate": "update",
+        "deactivate": "update",
     }
 
     def has_permission(self, request, view):
@@ -284,6 +286,89 @@ class StaffViewSet(FacilityScopedViewSet):
                 },
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="deactivate",
+    )
+    def deactivate(self, request, pk=None):
+        return self._set_staff_active(request, active=False)
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="activate",
+    )
+    def activate(self, request, pk=None):
+        return self._set_staff_active(request, active=True)
+
+    @transaction.atomic
+    def _set_staff_active(self, request, active):
+        # First retrieve through the facility-scoped queryset.
+        staff = self.get_object()
+
+        # Lock the database row to prevent concurrent status transitions.
+        staff = Staff.objects.select_for_update().select_related(
+            "user",
+            "facility",
+        ).get(
+            pk=staff.pk,
+            facility_id=request.user.facility_id,
+        )
+
+        previous_status = staff.is_active
+        revoked_sessions = 0
+
+        if not active:
+            # Revoke recorded active sessions even on repeated deactivation.
+            revoked_sessions = UserSession.objects.filter(
+                user_id=staff.user_id,
+                is_active=True,
+            ).update(is_active=False)
+
+        if previous_status != active:
+            staff.is_active = active
+            staff.save(update_fields=["is_active"])
+
+            AuditLog.objects.create(
+                facility=staff.facility,
+                user=request.user,
+                action=(
+                    "STAFF_ACTIVATED"
+                    if active
+                    else "STAFF_DEACTIVATED"
+                ),
+                model="Staff",
+                object_id=str(staff.pk),
+                metadata={
+                    "staff_id": staff.staff_id,
+                    "user_id": staff.user_id,
+                    "facility_id": staff.facility_id,
+                    "previous_status": previous_status,
+                    "new_status": active,
+                    "revoked_sessions": revoked_sessions,
+                },
+            )
+
+        return Response(
+            {
+                "message": (
+                    "Staff member activated successfully."
+                    if active
+                    else "Staff member deactivated successfully."
+                ),
+                "staff": {
+                    "id": staff.pk,
+                    "staff_id": staff.staff_id,
+                    "is_active": staff.is_active,
+                },
+                "revoked_sessions": revoked_sessions,
+                "status_changed": previous_status != active,
+            },
+            status=status.HTTP_200_OK,
         )
 
 class AttendanceViewSet(FacilityScopedViewSet):

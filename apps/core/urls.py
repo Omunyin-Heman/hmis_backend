@@ -1,12 +1,12 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
-from rest_framework_simplejwt.views import TokenRefreshView
 
 from .views import (
     FacilityViewSet,
     UserViewSet,
     soc_metrics,
     EmailLoginView,
+    SessionTokenRefreshView,
     audit_logs,
     UserAccessGrantView,
     UserAccessGrantBulkView,
@@ -21,7 +21,7 @@ router.register("users", UserViewSet, basename="users")
 
 urlpatterns = [
     path("auth/login/", EmailLoginView.as_view(), name="login"),
-    path("auth/refresh/", TokenRefreshView.as_view()),
+    path("auth/refresh/", SessionTokenRefreshView.as_view()),
     path("auth/me/", me),
     path("access-catalogue/", access_catalogue, name="access-catalogue"),
 

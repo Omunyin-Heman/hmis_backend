@@ -1,5 +1,6 @@
 from django.test import TestCase
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from apps.core.models import (
     AuditLog,
@@ -261,6 +262,123 @@ class LoginAuditTests(TestCase):
         )
 
         self.assertEqual(UserSession.objects.count(), 0)
+
+
+    def login_and_get_tokens(self):
+        response = self.client.post(
+            "/api/v1/core/auth/login/",
+            {
+                "email": self.user.email,
+                "password": self.password,
+            },
+            format="json",
+            REMOTE_ADDR="192.0.2.20",
+            HTTP_USER_AGENT="JWT Security Test",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        return response.data
+
+    def test_valid_access_token_can_access_me_endpoint(self):
+        tokens = self.login_and_get_tokens()
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}"
+        )
+
+        response = self.client.get("/api/v1/core/auth/me/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["user"]["email"], self.user.email)
+
+    def test_revoked_session_invalidates_existing_access_token(self):
+        tokens = self.login_and_get_tokens()
+
+        session = UserSession.objects.get(
+            user=self.user,
+            is_active=True,
+        )
+
+        access = AccessToken(tokens["access"])
+        self.assertEqual(
+            str(access["session_id"]),
+            str(session.pk),
+        )
+
+        session.is_active = False
+        session.save(update_fields=["is_active"])
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {tokens['access']}"
+        )
+
+        response = self.client.get("/api/v1/core/auth/me/")
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_revoked_session_rejects_refresh_token(self):
+        tokens = self.login_and_get_tokens()
+
+        session = UserSession.objects.get(
+            user=self.user,
+            is_active=True,
+        )
+
+        refresh = RefreshToken(tokens["refresh"])
+        self.assertEqual(
+            str(refresh["session_id"]),
+            str(session.pk),
+        )
+
+        session.is_active = False
+        session.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            "/api/v1/core/auth/refresh/",
+            {"refresh": tokens["refresh"]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_refresh_rotation_preserves_session_claim(self):
+        tokens = self.login_and_get_tokens()
+
+        session = UserSession.objects.get(
+            user=self.user,
+            is_active=True,
+        )
+
+        response = self.client.post(
+            "/api/v1/core/auth/refresh/",
+            {"refresh": tokens["refresh"]},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("access", response.data)
+        self.assertIn("refresh", response.data)
+
+        rotated_access = AccessToken(response.data["access"])
+        rotated_refresh = RefreshToken(response.data["refresh"])
+
+        self.assertEqual(
+            str(rotated_access["session_id"]),
+            str(session.pk),
+        )
+        self.assertEqual(
+            str(rotated_refresh["session_id"]),
+            str(session.pk),
+        )
+
+        # The previous refresh token must be blacklisted after rotation.
+        old_token_response = self.client.post(
+            "/api/v1/core/auth/refresh/",
+            {"refresh": tokens["refresh"]},
+            format="json",
+        )
+
+        self.assertEqual(old_token_response.status_code, 401)
 
 class CoreRelationshipTests(TestCase):
     def setUp(self):

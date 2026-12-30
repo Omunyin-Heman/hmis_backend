@@ -3,9 +3,9 @@ from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
 from django.http import JsonResponse
-from rest_framework_simplejwt.views import (
-    TokenObtainPairView,
-    TokenRefreshView,
+from apps.core.views import (
+    EmailLoginView,
+    SessionTokenRefreshView,
 )
 
 def home(request):
@@ -40,12 +40,12 @@ urlpatterns = [
     path("api/v1/appointments/",include("apps.appointments.urls"),),
     path(
     "api/v1/auth/token/",
-    TokenObtainPairView.as_view(),
+    EmailLoginView.as_view(),
     name="token_obtain_pair",
     ),
     path(
         "api/v1/auth/token/refresh/",
-        TokenRefreshView.as_view(),
+        SessionTokenRefreshView.as_view(),
         name="token_refresh",
     ),
 ]

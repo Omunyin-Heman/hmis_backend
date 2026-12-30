@@ -24,11 +24,26 @@ class StaffSerializer(serializers.ModelSerializer):
     class Meta:
         model = Staff
         fields = "__all__"
-        read_only_fields = ("facility",)
+        read_only_fields = (
+            "facility",
+            "user",
+            "is_active",
+            "date_joined",
+        )
+        validators = []
+
+    def _get_validation_facility(self):
+        if self.instance is not None:
+            return self.instance.facility
+
+        request = self.context.get("request")
+        return getattr(getattr(request, "user", None), "facility", None)
 
     def validate_department(self, value):
-        request = self.context["request"]
-        facility = getattr(request.user, "facility", None)
+        if value is None:
+            return value
+
+        facility = self._get_validation_facility()
 
         if facility is None:
             raise serializers.ValidationError(
@@ -37,10 +52,34 @@ class StaffSerializer(serializers.ModelSerializer):
 
         if value.facility_id != facility.id:
             raise serializers.ValidationError(
-                "The selected department does not belong to your facility."
+                "The selected department does not belong to this facility."
             )
 
         return value
+
+    def validate_staff_id(self, value):
+        facility = self._get_validation_facility()
+
+        if facility is None:
+            raise serializers.ValidationError(
+                "Your user account is not assigned to a facility."
+            )
+
+        queryset = Staff.objects.filter(
+            facility=facility,
+            staff_id=value,
+        )
+
+        if self.instance is not None:
+            queryset = queryset.exclude(pk=self.instance.pk)
+
+        if queryset.exists():
+            raise serializers.ValidationError(
+                "This staff ID already exists in this facility."
+            )
+
+        return value
+
 
 class StaffOnboardingSerializer(serializers.Serializer):
     email = serializers.EmailField()

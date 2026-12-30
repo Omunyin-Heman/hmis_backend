@@ -94,7 +94,7 @@ INSTALLED_APPS = [
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "apps.core.authentication.SessionJWTAuthentication",
     ),
 
     "DEFAULT_PERMISSION_CLASSES": (

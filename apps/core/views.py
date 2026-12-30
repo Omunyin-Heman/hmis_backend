@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from rest_framework.viewsets import ModelViewSet
 
 from rest_framework.permissions import IsAuthenticated
@@ -18,11 +18,13 @@ from .permissions import IsAdmin, IsAdminOrReadOnly
 from .models import Facility, SecurityEvent, UserSession, AuditLog
 from .serializers import (
     FacilitySerializer,
-    CustomTokenSerializer,
     AuditLogSerializer,
     UserSerializer,
 )
-from .authentication import EmailTokenObtainPairSerializer
+from .authentication import (
+    EmailTokenObtainPairSerializer,
+    SessionTokenRefreshSerializer,
+)
 
 from apps.core.events import send_dashboard_event
 from apps.core.permissions import IsAdmin
@@ -304,6 +306,10 @@ class EmailLoginView(TokenObtainPairView):
     serializer_class = EmailTokenObtainPairSerializer
 
 
+class SessionTokenRefreshView(TokenRefreshView):
+    serializer_class = SessionTokenRefreshSerializer
+
+
 # =====================================================
 # FACILITY VIEWSET
 # =====================================================
@@ -364,14 +370,6 @@ def login_view(request):
             "role": getattr(user, "role", None),
         },
     })
-
-
-# =====================================================
-# OPTIONAL STANDARD JWT LOGIN
-# =====================================================
-
-class CustomLoginView(TokenObtainPairView):
-    serializer_class = CustomTokenSerializer
 
 
 # =====================================================

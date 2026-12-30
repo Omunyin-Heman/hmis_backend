@@ -109,6 +109,7 @@ class RadiologyOrderViewSet(viewsets.ModelViewSet):
         "priority",
         "study_type",
         "patient",
+        "encounter",
     ]
 
     ordering_fields = [

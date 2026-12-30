@@ -549,6 +549,20 @@ class RadiologyOrderFacilityQuerysetTests(TestCase):
             ),
             [self.order_a.pk],
         )
+        self.assertEqual(
+            self.get_api_order_ids(
+                self.user_a,
+                {"encounter": self.encounter_a.pk},
+            ),
+            [self.order_a.pk],
+        )
+        self.assertEqual(
+            self.get_api_order_ids(
+                self.user_a,
+                {"encounter": other_encounter.pk},
+            ),
+            [other_order.pk],
+        )
         facility_results = self.get_api_order_ids(self.user_a)
         study_results = self.get_api_order_ids(
             self.user_a,

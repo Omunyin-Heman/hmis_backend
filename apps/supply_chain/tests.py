@@ -843,6 +843,104 @@ class StockIssueBatchAllocationServiceTests(TestCase):
         )
         self.assertEqual(StockLedger.objects.count(), before_ledger)
 
+    def test_duplicate_item_lines_are_rejected_without_stock_changes(self):
+        batch = self.make_batch(
+            "ALLOC-DUPLICATE",
+            timezone.localdate() + timedelta(days=10),
+            10,
+        )
+
+        before_issues = StockIssue.objects.count()
+        before_items = self.item.stockissueitem_set.count()
+        before_allocations = StockIssueBatchAllocation.objects.count()
+        before_ledger = StockLedger.objects.count()
+
+        with self.assertRaises(ValidationError) as raised:
+            issue_stock(
+                facility=self.facility,
+                location=self.location,
+                items=[
+                    {"item": self.item, "quantity_issued": 2},
+                    {"item": self.item, "quantity_issued": 3},
+                ],
+                issued_by=self.user,
+                issued_to="Pharmacy",
+            )
+
+        self.assertIn("appears more than once", str(raised.exception))
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(StockIssue.objects.count(), before_issues)
+        self.assertEqual(self.item.stockissueitem_set.count(), before_items)
+        self.assertEqual(
+            StockIssueBatchAllocation.objects.count(),
+            before_allocations,
+        )
+        self.assertEqual(StockLedger.objects.count(), before_ledger)
+
+    def test_inactive_location_is_rejected_without_stock_changes(self):
+        batch = self.make_batch(
+            "ALLOC-INACTIVE-LOCATION",
+            timezone.localdate() + timedelta(days=10),
+            10,
+        )
+        self.location.is_active = False
+        self.location.save(update_fields=["is_active"])
+
+        before_issues = StockIssue.objects.count()
+        before_ledger = StockLedger.objects.count()
+
+        with self.assertRaises(ValidationError) as raised:
+            issue_stock(
+                facility=self.facility,
+                location=self.location,
+                items=[{"item": self.item, "quantity_issued": 2}],
+                issued_by=self.user,
+                issued_to="Pharmacy",
+            )
+
+        self.assertIn("invalid, inactive", str(raised.exception))
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(StockIssue.objects.count(), before_issues)
+        self.assertEqual(StockLedger.objects.count(), before_ledger)
+
+    def test_foreign_facility_location_is_rejected_without_stock_changes(self):
+        batch = self.make_batch(
+            "ALLOC-FOREIGN-LOCATION",
+            timezone.localdate() + timedelta(days=10),
+            10,
+        )
+        other_facility = Facility.objects.create(
+            name="Other Issue Location Facility",
+            facility_code=f"ISSUE-LOC-{uuid.uuid4().hex[:8].upper()}",
+            type="Hospital",
+        )
+        foreign_location = StoreLocation.objects.create(
+            facility=other_facility,
+            name="Foreign Issue Store",
+            code=f"FOREIGN-{uuid.uuid4().hex[:8].upper()}",
+            location_type=StoreLocation.LocationType.MAIN_STORE,
+        )
+
+        before_issues = StockIssue.objects.count()
+        before_ledger = StockLedger.objects.count()
+
+        with self.assertRaises(ValidationError) as raised:
+            issue_stock(
+                facility=self.facility,
+                location=foreign_location,
+                items=[{"item": self.item, "quantity_issued": 2}],
+                issued_by=self.user,
+                issued_to="Pharmacy",
+            )
+
+        self.assertIn("does not belong to your facility", str(raised.exception))
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(StockIssue.objects.count(), before_issues)
+        self.assertEqual(StockLedger.objects.count(), before_ledger)
+
     def test_stock_issue_status_is_read_only(self):
         serializer = StockIssueSerializer()
 

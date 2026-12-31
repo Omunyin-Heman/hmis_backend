@@ -113,12 +113,16 @@ def issue_stock(
         seen_item_ids.add(item.pk)
 
     with transaction.atomic():
-        for item_data in items:
+        # Acquire inventory-item locks in a stable order to reduce
+        # deadlock risk when concurrent issues contain overlapping items.
+        locked_items = {}
+
+        for item_id in sorted(seen_item_ids):
             verified_item = (
                 InventoryItem.objects
                 .select_for_update()
                 .filter(
-                    pk=item_data["item"].pk,
+                    pk=item_id,
                     facility=facility,
                 )
                 .first()
@@ -132,7 +136,11 @@ def issue_stock(
                     )
                 })
 
-            item_data["item"] = verified_item
+            locked_items[item_id] = verified_item
+
+        # Keep the submitted issue-line order while using the locked rows.
+        for item_data in items:
+            item_data["item"] = locked_items[item_data["item"].pk]
 
         issue = StockIssue.objects.create(
             facility=facility,

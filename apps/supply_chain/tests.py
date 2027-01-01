@@ -13,6 +13,7 @@ from apps.core.models import Facility, User
 from .models import (
     InventoryItem,
     StockAdjustment,
+    StockAdjustmentItem,
     PurchaseOrder,
     PurchaseOrderItem,
     Supplier,
@@ -2066,6 +2067,136 @@ class StockReceiptTenantRegressionTests(TestCase):
             Decimal("62.50"),
         )
 
+    def test_stock_summary_quantity_reconciles_with_batch_valuation(self):
+        batch = self.make_batch(
+            self.destination,
+            "STOCK-RECONCILIATION-BATCH",
+        )
+
+        StockLedger.objects.create(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            quantity=5,
+            reference="STOCK-RECONCILIATION-RECEIPT",
+            cost_price=Decimal("12.50"),
+            performed_by=self.user,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        stock_response = client.get(
+            "/api/v1/supply-chain/stock/"
+        )
+        valuation_response = client.get(
+            "/api/v1/supply-chain/stock/valuation/"
+        )
+
+        self.assertEqual(stock_response.status_code, 200)
+        self.assertEqual(valuation_response.status_code, 200)
+
+        stock_item = next(
+            row for row in stock_response.data
+            if row["item"] == self.item.name
+        )
+
+        valued_batch = next(
+            row for row in valuation_response.data["batches"]
+            if row["batch_id"] == batch.id
+        )
+
+        self.assertEqual(stock_item["stock"], 5)
+        self.assertEqual(valued_batch["quantity_available"], 5)
+        self.assertEqual(
+            stock_item["stock"],
+            valued_batch["quantity_available"],
+        )
+
+    def test_stock_adjustment_reconciles_stock_summary_and_valuation(self):
+        batch = self.make_batch(
+            self.destination,
+            "STOCK-ADJUSTMENT-RECONCILIATION-BATCH",
+        )
+
+        # Establish the original stock balance in the ledger.
+        StockLedger.objects.create(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            quantity=5,
+            reference="STOCK-ADJUSTMENT-RECONCILIATION-RECEIPT",
+            cost_price=Decimal("12.50"),
+            performed_by=self.user,
+        )
+
+        # Adjust the physical stock from 5 to 8.
+        serializer = StockAdjustmentSerializer(
+            data={
+                "location": self.destination.pk,
+                "adjustment_no": "STOCK-ADJUSTMENT-RECON-001",
+                "reason": "Stock reconciliation test",
+                "items": [
+                    {
+                        "item": self.item.pk,
+                        "batch": batch.pk,
+                        "adjusted_quantity": 8,
+                    }
+                ],
+            },
+            context={"request": self.request},
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        adjustment = serializer.save()
+
+        batch.refresh_from_db()
+
+        self.assertEqual(batch.quantity_available, 8)
+
+        adjustment_ledger = StockLedger.objects.get(
+            reference=f"Adjustment-{adjustment.adjustment_no}"
+        )
+
+        self.assertEqual(adjustment_ledger.quantity, 3)
+        self.assertEqual(
+            adjustment_ledger.transaction_type,
+            StockLedger.TransactionType.ADJUSTMENT,
+        )
+
+        # Verify that stock summary and valuation agree after adjustment.
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        stock_response = client.get(
+            "/api/v1/supply-chain/stock/"
+        )
+        valuation_response = client.get(
+            "/api/v1/supply-chain/stock/valuation/"
+        )
+
+        self.assertEqual(stock_response.status_code, 200)
+        self.assertEqual(valuation_response.status_code, 200)
+
+        stock_item = next(
+            row for row in stock_response.data
+            if row["item"] == self.item.name
+        )
+
+        valued_batch = next(
+            row for row in valuation_response.data["batches"]
+            if row["batch_id"] == batch.id
+        )
+
+        self.assertEqual(stock_item["stock"], 8)
+        self.assertEqual(valued_batch["quantity_available"], 8)
+        self.assertEqual(
+            stock_item["stock"],
+            valued_batch["quantity_available"],
+        )
+
     def test_partial_and_final_receipts_reconcile_po_batch_and_ledger(self):
         order = self.make_purchase_order(
             self.item,
@@ -2245,6 +2376,97 @@ class StockReceiptTenantRegressionTests(TestCase):
 
         self.assertEqual(source_net, 6)
         self.assertEqual(destination_net, 4)
+
+    def test_stock_ledger_api_only_returns_current_facility_entries(self):
+        other_item = InventoryItem.objects.create(
+            facility=self.other_facility,
+            name="Other Facility Reagent",
+            category=InventoryItem.Category.REAGENT,
+            unit="kit",
+            reorder_level=1,
+        )
+
+        own_entry = StockLedger.objects.create(
+            facility=self.facility,
+            item=self.item,
+            location=self.destination,
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            quantity=5,
+            reference="LEDGER-TENANT-OWN",
+            cost_price=Decimal("12.50"),
+            performed_by=self.user,
+        )
+
+        other_entry = StockLedger.objects.create(
+            facility=self.other_facility,
+            item=other_item,
+            transaction_type=StockLedger.TransactionType.RECEIPT,
+            quantity=9,
+            reference="LEDGER-TENANT-OTHER",
+            cost_price=Decimal("15.00"),
+            performed_by=self.user,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        response = client.get("/api/v1/supply-chain/ledger/")
+
+        self.assertEqual(response.status_code, 200)
+
+        returned_ids = {
+            row["id"] for row in response.data
+        }
+
+        self.assertIn(own_entry.id, returned_ids)
+        self.assertNotIn(other_entry.id, returned_ids)
+
+    def test_stock_ledger_api_returns_empty_for_admin_without_facility(self):
+        user_without_facility = User.objects.create_user(
+            email="ledger-no-facility@example.com",
+            password="Strong-Test-Password-123!",
+            facility=None,
+            role="admin",
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=user_without_facility)
+
+        response = client.get("/api/v1/supply-chain/ledger/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 0)
+
+    def test_non_admin_cannot_access_stock_ledger_api(self):
+        non_admin = User.objects.create_user(
+            email="ledger-non-admin@example.com",
+            password="Strong-Test-Password-123!",
+            facility=self.facility,
+            role="doctor",
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=non_admin)
+
+        response = client.get("/api/v1/supply-chain/ledger/")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_stock_ledger_api_rejects_write_operations(self):
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+
+        url = "/api/v1/supply-chain/ledger/"
+
+        responses = [
+            client.post(url, {}, format="json"),
+            client.put(url, {}, format="json"),
+            client.patch(url, {}, format="json"),
+            client.delete(url),
+        ]
+
+        for response in responses:
+            self.assertEqual(response.status_code, 405)
 
 class PurchaseOrderRegressionTests(TestCase):
     def setUp(self):
@@ -2572,3 +2794,137 @@ class StockAdjustmentImmutabilityAPITests(TestCase):
 
         self.assertIn("status", serializer.fields)
         self.assertTrue(serializer.fields["status"].read_only)
+
+    def make_adjustment_batch(self, batch_number):
+        item = InventoryItem.objects.create(
+            facility=self.facility,
+            name=f"Adjustment Test Item {batch_number}",
+            category=InventoryItem.Category.REAGENT,
+            unit="kit",
+            reorder_level=1,
+        )
+
+        batch = StockBatch.objects.create(
+            facility=self.facility,
+            item=item,
+            location=self.location,
+            batch_number=batch_number,
+            quantity_received=10,
+            quantity_available=5,
+            unit_cost=Decimal("12.50"),
+        )
+
+        return item, batch
+
+    def test_stock_increase_creates_positive_adjustment_ledger_entry(self):
+        item, batch = self.make_adjustment_batch("ADJ-INCREASE-001")
+
+        serializer = StockAdjustmentSerializer(
+            data={
+                "location": self.location.pk,
+                "adjustment_no": "ADJ-INCREASE-001",
+                "reason": "Physical stock count increase",
+                "items": [
+                    {
+                        "item": item.pk,
+                        "batch": batch.pk,
+                        "adjusted_quantity": 8,
+                    }
+                ],
+            },
+            context={
+                "request": SimpleNamespace(user=self.user)
+            },
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        adjustment = serializer.save()
+
+        batch.refresh_from_db()
+
+        self.assertEqual(batch.quantity_available, 8)
+
+        ledger = StockLedger.objects.get(
+            reference=f"Adjustment-{adjustment.adjustment_no}"
+        )
+        self.assertEqual(ledger.quantity, 3)
+        self.assertEqual(ledger.transaction_type, "adjustment")
+        self.assertEqual(ledger.item_id, item.pk)
+        self.assertEqual(ledger.location_id, self.location.pk)
+        self.assertEqual(ledger.cost_price, Decimal("12.50"))
+
+    def test_stock_decrease_creates_negative_adjustment_ledger_entry(self):
+        item, batch = self.make_adjustment_batch("ADJ-DECREASE-001")
+
+        serializer = StockAdjustmentSerializer(
+            data={
+                "location": self.location.pk,
+                "adjustment_no": "ADJ-DECREASE-001",
+                "reason": "Physical stock count decrease",
+                "items": [
+                    {
+                        "item": item.pk,
+                        "batch": batch.pk,
+                        "adjusted_quantity": 3,
+                    }
+                ],
+            },
+            context={
+                "request": SimpleNamespace(user=self.user)
+            },
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        adjustment = serializer.save()
+
+        batch.refresh_from_db()
+
+        self.assertEqual(batch.quantity_available, 3)
+
+        ledger = StockLedger.objects.get(
+            reference=f"Adjustment-{adjustment.adjustment_no}"
+        )
+        self.assertEqual(ledger.quantity, -2)
+        self.assertEqual(ledger.transaction_type, "adjustment")
+
+    def test_unchanged_stock_creates_no_adjustment_ledger_entry(self):
+        item, batch = self.make_adjustment_batch("ADJ-UNCHANGED-001")
+
+        serializer = StockAdjustmentSerializer(
+            data={
+                "location": self.location.pk,
+                "adjustment_no": "ADJ-UNCHANGED-001",
+                "reason": "Physical stock count unchanged",
+                "items": [
+                    {
+                        "item": item.pk,
+                        "batch": batch.pk,
+                        "adjusted_quantity": 5,
+                    }
+                ],
+            },
+            context={
+                "request": SimpleNamespace(user=self.user)
+            },
+        )
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        adjustment = serializer.save()
+
+        batch.refresh_from_db()
+
+        self.assertEqual(batch.quantity_available, 5)
+
+        self.assertFalse(
+            StockLedger.objects.filter(
+                reference=f"Adjustment-{adjustment.adjustment_no}"
+            ).exists()
+        )
+
+        adjustment_item = StockAdjustmentItem.objects.get(
+            adjustment=adjustment,
+            batch=batch,
+        )
+        self.assertEqual(adjustment_item.previous_quantity, 5)
+        self.assertEqual(adjustment_item.adjusted_quantity, 5)
+        self.assertEqual(adjustment_item.difference, 0)

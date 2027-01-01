@@ -1,5 +1,5 @@
 ﻿from rest_framework import serializers
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.db.models import Sum
 from .services import issue_stock
@@ -787,6 +787,26 @@ class StockTransferSerializer(serializers.ModelSerializer):
                 }
             )
 
+        if not source_location.is_active:
+            raise serializers.ValidationError(
+                {
+                    "source_location": (
+                        "Stock transfers cannot use an inactive "
+                        "source location."
+                    )
+                }
+            )
+
+        if not destination_location.is_active:
+            raise serializers.ValidationError(
+                {
+                    "destination_location": (
+                        "Stock transfers cannot use an inactive "
+                        "destination location."
+                    )
+                }
+            )
+
         if source_location.id == destination_location.id:
             raise serializers.ValidationError(
                 {
@@ -1027,16 +1047,77 @@ class StockTransferSerializer(serializers.ModelSerializer):
                 )
 
                 if destination_batch is None:
-                    destination_batch = StockBatch.objects.create(
-                        facility=facility,
-                        item=item,
-                        location=destination_location,
-                        batch_number=batch.batch_number,
-                        expiry_date=batch.expiry_date,
-                        quantity_received=quantity,
-                        quantity_available=quantity,
-                        unit_cost=batch.unit_cost,
-                    )
+                    try:
+                        with transaction.atomic():
+                            destination_batch = StockBatch.objects.create(
+                                facility=facility,
+                                item=item,
+                                location=destination_location,
+                                batch_number=batch.batch_number,
+                                expiry_date=batch.expiry_date,
+                                quantity_received=quantity,
+                                quantity_available=quantity,
+                                unit_cost=batch.unit_cost,
+                            )
+                    except IntegrityError as exc:
+                        cause = exc.__cause__
+                        diagnostics = getattr(cause, "diag", None)
+                        constraint_name = getattr(
+                            diagnostics,
+                            "constraint_name",
+                            None,
+                        )
+
+                        if (
+                            constraint_name
+                            != "unique_batch_per_facility_item_location"
+                        ):
+                            raise
+
+                        destination_batch = (
+                            StockBatch.objects
+                            .select_for_update()
+                            .get(
+                                facility=facility,
+                                item=item,
+                                location=destination_location,
+                                batch_number=batch.batch_number,
+                            )
+                        )
+
+                        if (
+                            destination_batch.expiry_date is not None
+                            and batch.expiry_date is not None
+                            and destination_batch.expiry_date
+                            != batch.expiry_date
+                        ):
+                            raise serializers.ValidationError(
+                                {
+                                    "items": (
+                                        f"Destination batch "
+                                        f"{batch.batch_number} has a "
+                                        "different expiry date."
+                                    )
+                                }
+                            )
+
+                        destination_batch.quantity_received += quantity
+                        destination_batch.quantity_available += quantity
+
+                        if destination_batch.expiry_date is None:
+                            destination_batch.expiry_date = batch.expiry_date
+
+                        if destination_batch.unit_cost == 0:
+                            destination_batch.unit_cost = batch.unit_cost
+
+                        destination_batch.save(
+                            update_fields=[
+                                "expiry_date",
+                                "quantity_received",
+                                "quantity_available",
+                                "unit_cost",
+                            ]
+                        )
                 else:
                     if (
                         destination_batch.expiry_date is not None
@@ -1718,6 +1799,7 @@ class StockAdjustmentSerializer(serializers.ModelSerializer):
             "adjusted_by",
             "adjustment_date",
             "adjusted_by_name",
+            "status",
         )
 
     def get_adjusted_by_name(self, obj):
@@ -1761,6 +1843,16 @@ class StockAdjustmentSerializer(serializers.ModelSerializer):
                     "location": (
                         "The selected store location does not "
                         "belong to your facility."
+                    )
+                }
+            )
+
+        if not location.is_active:
+            raise serializers.ValidationError(
+                {
+                    "location": (
+                        "Stock adjustments cannot be made "
+                        "against an inactive store location."
                     )
                 }
             )

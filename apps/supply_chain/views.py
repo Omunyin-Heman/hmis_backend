@@ -749,6 +749,15 @@ class StockAdjustmentViewSet(FacilityScopedSupplyChainViewSet):
     queryset = StockAdjustment.objects.all()
     serializer_class = StockAdjustmentSerializer
 
+    def update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PUT")
+
+    def partial_update(self, request, *args, **kwargs):
+        raise MethodNotAllowed("PATCH")
+
+    def destroy(self, request, *args, **kwargs):
+        raise MethodNotAllowed("DELETE")
+
 class StockLedgerViewSet(viewsets.ReadOnlyModelViewSet):
     """
     Read-only stock movement history for the authenticated user's facility.

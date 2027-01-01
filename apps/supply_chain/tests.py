@@ -1,4 +1,4 @@
-import uuid
+﻿import uuid
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ from rest_framework.test import APIClient
 from apps.core.models import Facility, User
 from .models import (
     InventoryItem,
+    StockAdjustment,
     PurchaseOrder,
     PurchaseOrderItem,
     Supplier,
@@ -33,6 +34,7 @@ from .serializers import (
     PurchaseRequisitionSerializer,
     PurchaseOrderSerializer,
     StockIssueSerializer,
+    StockAdjustmentSerializer,
 )
 from .services import issue_stock
 from apps.hr.models import Department
@@ -459,6 +461,51 @@ class StockTransferExpiryRegressionTests(TestCase):
         for entry in ledger_entries:
             self.assertEqual(entry.cost_price, Decimal("12.50"))
 
+    def test_inactive_source_location_is_rejected(self):
+        self.source.is_active = False
+        self.source.save(update_fields=["is_active"])
+
+        serializer = self.serializer()
+        data = self.transfer_data(
+            "TR-INACTIVE-SOURCE-001",
+            [],
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            serializer.validate(data)
+
+        self.assertIn(
+            "inactive source location",
+            str(context.exception).lower(),
+        )
+        self.assertFalse(
+            StockTransfer.objects.filter(
+                transfer_no="TR-INACTIVE-SOURCE-001"
+            ).exists()
+        )
+
+    def test_inactive_destination_location_is_rejected(self):
+        self.destination.is_active = False
+        self.destination.save(update_fields=["is_active"])
+
+        serializer = self.serializer()
+        data = self.transfer_data(
+            "TR-INACTIVE-DESTINATION-001",
+            [],
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            serializer.validate(data)
+
+        self.assertIn(
+            "inactive destination location",
+            str(context.exception).lower(),
+        )
+        self.assertFalse(
+            StockTransfer.objects.filter(
+                transfer_no="TR-INACTIVE-DESTINATION-001"
+            ).exists()
+        )
 
 class StockIssueBatchAllocationServiceTests(TestCase):
     """Regression tests for atomic stock issues and batch traceability."""
@@ -2433,3 +2480,95 @@ class PurchaseOrderRegressionTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 404)
+
+
+class StockAdjustmentImmutabilityAPITests(TestCase):
+    def setUp(self):
+        self.facility = Facility.objects.create(
+            name="Adjustment Test Facility",
+            facility_code="ADJUSTMENT-TEST-001",
+            type="Hospital",
+        )
+        self.user = User.objects.create_user(
+            email="adjustment-test@example.com",
+            password="Strong-Test-Password-123!",
+            facility=self.facility,
+            role="admin",
+        )
+        self.location = StoreLocation.objects.create(
+            facility=self.facility,
+            name="Adjustment Test Store",
+            code="ADJ-TEST-STORE",
+            location_type=StoreLocation.LocationType.MAIN_STORE,
+        )
+        self.adjustment = StockAdjustment.objects.create(
+            facility=self.facility,
+            adjustment_no="ADJ-IMMUTABLE-001",
+            location=self.location,
+            reason="Physical stock count",
+            adjusted_by=self.user,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.url = (
+            f"/api/v1/supply-chain/adjustments/"
+            f"{self.adjustment.pk}/"
+        )
+
+    def test_adjustment_cannot_be_updated_or_deleted(self):
+        patch_response = self.client.patch(
+            self.url,
+            {"reason": "Changed reason"},
+            format="json",
+        )
+        put_response = self.client.put(
+            self.url,
+            {"reason": "Changed reason"},
+            format="json",
+        )
+        delete_response = self.client.delete(self.url)
+
+        self.assertEqual(patch_response.status_code, 405)
+        self.assertEqual(put_response.status_code, 405)
+        self.assertEqual(delete_response.status_code, 405)
+
+        self.adjustment.refresh_from_db()
+        self.assertEqual(
+            self.adjustment.reason,
+            "Physical stock count",
+        )
+        self.assertTrue(
+            StockAdjustment.objects.filter(
+                pk=self.adjustment.pk
+            ).exists()
+        )
+
+    def test_inactive_location_is_rejected(self):
+        self.location.is_active = False
+        self.location.save(update_fields=["is_active"])
+
+        serializer = StockAdjustmentSerializer(
+            data={
+                "location": self.location.pk,
+                "adjustment_no": "ADJ-INACTIVE-001",
+                "reason": "Inactive location test",
+                "items": [],
+            },
+            context={"request": SimpleNamespace(user=self.user)},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("location", serializer.errors)
+        self.assertIn(
+            "inactive store location",
+            str(serializer.errors["location"]).lower(),
+        )
+
+    def test_status_is_read_only(self):
+        serializer = StockAdjustmentSerializer(
+            instance=self.adjustment,
+            context={"request": SimpleNamespace(user=self.user)},
+        )
+
+        self.assertIn("status", serializer.fields)
+        self.assertTrue(serializer.fields["status"].read_only)
